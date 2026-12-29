@@ -44,7 +44,7 @@ export async function withBackground(
   } catch (error) {
     // The call is only less realistic without it.
     logger.warning(
-      `Leaving out the background noise '${noise.audio}', which has to be a 16-bit WAV file or a link to one: ${(error as Error).message}`,
+      `Leaving out the background noise '${noise.audio.split("?")[0]}', which has to be a 16-bit WAV file or a link to one: ${(error as Error).message}`,
     );
     return speech;
   }

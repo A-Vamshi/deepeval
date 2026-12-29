@@ -13,7 +13,12 @@ import {
   toAudio,
   type Pcm,
 } from "@/voice/pcm";
-import { now, type AgentEvent, type AgentSpeech } from "@/voice/turn";
+import {
+  EMPTY_TURN_GRACE_S,
+  now,
+  type AgentEvent,
+  type AgentSpeech,
+} from "@/voice/turn";
 
 const logger = getLogger("deepeval.voice.interruption");
 
@@ -23,8 +28,8 @@ const LEAD_S = 0.6;
 const GAVE_WAY_MS = 300;
 /** How often to look at the time while nothing is heard. */
 const POLL_S = 0.05;
-/** How long an agent that ended without speaking gets to say otherwise. */
-const EMPTY_TURN_GRACE_S = 1;
+/** Further behind than this, the agent isn't where it was heard to be. */
+const MAX_LAG_S = 0.1;
 /** Transcribers can miss a word that's cut off without silence after it. */
 const TRANSCRIPTION_PAD_S = 0.3;
 /** Anything shorter that the caller cut off isn't worth a turn. */
@@ -92,6 +97,8 @@ export interface InterruptibleReplyOptions {
   /** What the agent gave up on saying when the caller spoke. */
   cutOff?: AgentSpeech;
   interjection?: Promise<Interjection | undefined>;
+  /** How long the caller waits for the agent to begin. */
+  patienceS?: number;
   transcribe(pcm: Pcm): Promise<string>;
   /** Seconds since the call began. */
   inCall(at: number): number;
@@ -147,6 +154,8 @@ class InterruptibleExchange {
   private hasRetried = false;
   private ready?: Interjection;
   private deadline: number;
+  /** When what was heard last was said. */
+  private heardUntil = 0;
   private last?: Turn;
   private cutOff?: Turn;
   /** Speaking and transcribing, which listening doesn't stop for. */
@@ -167,10 +176,16 @@ class InterruptibleExchange {
     for (;;) {
       const event = await line.playback.next(POLL_S);
       if (event?.error) throw event.error;
-      // Audio is timed by when it's heard, in case this has fallen behind.
-      const at = event?.audio ? event.receivedAt : now();
+      // Timed by when it's heard, in case this has fallen behind. Anything else
+      // would look like a silence.
+      const at = event ? Math.max(this.heardUntil, event.receivedAt) : now();
+      this.heardUntil = at;
       if (event) this.hear(event, at);
-      if (event?.callEnded || now() >= this.deadline) {
+      if (
+        event?.callEnded ||
+        now() >= this.deadline ||
+        this.hasLostPatience(at)
+      ) {
         this.record({ isUnfinished: !event?.callEnded });
         return this.last ?? this.cutOff;
       }
@@ -239,7 +254,7 @@ class InterruptibleExchange {
 
   private cutInIfDue(at: number): void {
     const { reply, ready } = this;
-    if (this.overlap) return;
+    if (this.overlap || now() - at > MAX_LAG_S) return;
     if (
       ready &&
       reply.isScheduled &&
@@ -327,6 +342,18 @@ class InterruptibleExchange {
   // ==========================================
   // The reply
   // ==========================================
+
+  private hasLostPatience(at: number): boolean {
+    const { line, patienceS } = this.options;
+    const { startedAt, askedAt } = this.reply;
+    return (
+      patienceS !== undefined &&
+      startedAt === undefined &&
+      !this.overlap &&
+      !line.isHeld() &&
+      at - askedAt >= patienceS
+    );
+  }
 
   private quietMs(at: number): number {
     const { startedAt, speakingUntil } = this.reply;

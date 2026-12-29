@@ -10,6 +10,8 @@ export interface AgentChannel {
   readonly isLive: boolean;
   /** Whether the agent has ended the conversation. */
   readonly hasEnded: boolean;
+  /** Why it ended, when that isn't the agent's doing. */
+  readonly endReason?: string;
   open(): Promise<void>;
   /** Let the agent speak first. Adds what it said, if anything, to `turns`. */
   listenForGreeting(turns: Turn[]): Promise<void>;
@@ -21,8 +23,9 @@ export interface AgentChannel {
   /**
    * Send the last of `turns`, the user's, and add what follows: the agent's reply,
    * and anything the user said over it. Returns the last thing the agent said.
+   * A live user waits `patienceS` for it to begin.
    */
-  exchange(turns: Turn[]): Promise<Turn>;
+  exchange(turns: Turn[], patienceS?: number): Promise<Turn>;
   /** Release everything, whether or not the conversation succeeded. */
   close(): Promise<void>;
   /** Add what only the channel knows to the finished test case. */

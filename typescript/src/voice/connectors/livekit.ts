@@ -21,8 +21,18 @@ const TOKEN_TTL_S = 3600;
 // https://docs.livekit.io/agents/multimodality/text/
 const TRANSCRIPTION_TOPIC = "lk.transcription";
 const TRANSCRIPTION_FINAL_ATTRIBUTE = "lk.transcription_final";
+const TRANSCRIPTION_SEGMENT_ATTRIBUTE = "lk.segment_id";
 const AGENT_STATE_ATTRIBUTE = "lk.agent.state";
 const BACKGROUND_AUDIO_TRACK = "background_audio";
+
+/** An agent can hang up by closing the room, or by putting the caller out. */
+const HUNG_UP_REASONS = [
+  "UNKNOWN_REASON",
+  "CLIENT_INITIATED",
+  "PARTICIPANT_REMOVED",
+  "ROOM_DELETED",
+  "ROOM_CLOSED",
+];
 
 /** An agent goes in and out of `speaking` within one reply. */
 const TURN_END_SETTLE_MS = 500;
@@ -48,7 +58,13 @@ export interface LiveKitConnectorOptions extends StreamingConnectorOptions {
   identity?: string;
 }
 
-/** An agent in a LiveKit room. */
+/**
+ * An agent in a LiveKit room.
+ *
+ * LiveKit keeps the process running once it's been used. A script that should
+ * end by itself has to call `dispose()` from `@livekit/rtc-node` when all of its
+ * calls are over. Nothing in the process can use LiveKit after that.
+ */
 export class LiveKitConnector extends StreamingConnector {
   protected readonly receiveSampleRate = SAMPLE_RATE;
   private readonly options: LiveKitConnectorOptions;
@@ -90,7 +106,7 @@ export class LiveKitConnector extends StreamingConnector {
     const roomName =
       this.options.roomName ?? `deepeval-${randomUUID().slice(0, 13)}`;
     const token = this.options.token ?? (await this.createToken(roomName));
-    const call = new Call(rtc, this.identity, this.options.agentIdentity, {
+    const call = new Call(rtc, this.options.agentIdentity, {
       onAudio: (audio) => this.events.push({ audio, receivedAt: now() }),
       onSaid: (transcriptSegment) =>
         this.events.push({ transcriptSegment, receivedAt: now() }),
@@ -98,8 +114,12 @@ export class LiveKitConnector extends StreamingConnector {
         this.events.push({ providerTranscript, receivedAt: now() }),
       onTurnEnd: () =>
         this.events.push({ turnComplete: true, receivedAt: now() }),
-      onCallEnd: () => {
-        if (this.call === call) this.endCall();
+      onCallEnd: (reason) => {
+        if (this.call !== call || this.callEnded) return;
+        const lost =
+          reason && `The connection to the LiveKit room was lost (${reason})`;
+        if (lost) logger.warning(`${lost}.`);
+        this.endCall(lost);
       },
     });
     this.call = call;
@@ -166,7 +186,8 @@ interface CallHandlers {
   onSaid(text: string): void;
   onHeard(text: string): void;
   onTurnEnd(): void;
-  onCallEnd(): void;
+  /** `reason` is for when nobody hung up. */
+  onCallEnd(reason?: string): void;
 }
 
 /** One call: a room, the caller's microphone in it, and the agent's voice. */
@@ -176,7 +197,9 @@ class Call {
 
   private readonly room: LiveKit.Room;
   private readonly source: LiveKit.AudioSource;
+  private microphone?: LiveKit.LocalTrack;
   private agent?: LiveKit.Participant;
+  private agentTrack?: LiveKit.Track;
   private audioReader?: ReadableStreamDefaultReader<LiveKit.AudioFrame>;
   private readonly agentHeard: Promise<void>;
   private setAgentHeard!: () => void;
@@ -186,11 +209,11 @@ class Call {
   private hasSpoken = false;
   private saidSomething = false;
   private openTranscripts = 0;
+  private readonly segmentsRead = new Set<string>();
   private turnEndTimer?: NodeJS.Timeout;
 
   constructor(
     private readonly rtc: LiveKit.Rtc,
-    private readonly identity: string,
     private readonly agentIdentity: string | undefined,
     private readonly handlers: CallHandlers,
   ) {
@@ -205,23 +228,43 @@ class Call {
     room.on("trackSubscribed", (track, publication, participant) =>
       this.attach(track, publication, participant),
     );
+    // It's published again after a reconnect.
+    room.on("trackUnsubscribed", (track) => {
+      if (track !== this.agentTrack) return;
+      this.agentTrack = undefined;
+      this.audioReader?.cancel().catch(() => {});
+    });
     room.on("participantDisconnected", ({ identity }) => {
       if (identity === this.agent?.identity) this.end();
     });
-    room.on("disconnected", () => this.end());
+    room.on("disconnected", (reason) => {
+      const name = rtc.DisconnectReason?.[reason] ?? "UNKNOWN_REASON";
+      this.end(HUNG_UP_REASONS.includes(name) ? undefined : name);
+    });
     room.on("participantAttributesChanged", (changed, participant) => {
       const state = changed[AGENT_STATE_ATTRIBUTE];
       if (state && this.isAgent(participant)) this.setAgentState(state);
     });
     room.registerTextStreamHandler(TRANSCRIPTION_TOPIC, (reader, sender) => {
-      void this.readTranscript(reader, sender.identity === this.identity);
+      const { identity } = sender;
+      // A token of the caller's own decides who they are.
+      const isCaller = identity === room.localParticipant?.identity;
+      const speaker = room.remoteParticipants.get(identity);
+      const isAgent =
+        identity === this.agent?.identity ||
+        (speaker !== undefined && this.isAgent(speaker));
+      if (isCaller || isAgent) void this.readTranscript(reader, isCaller);
     });
 
     await room.connect(url, token, { autoSubscribe: true, dynacast: false });
     if (!room.localParticipant)
       throw new DeepEvalError("Couldn't join the LiveKit room.");
+    this.microphone = rtc.LocalAudioTrack.createAudioTrack(
+      "deepeval-user",
+      this.source,
+    );
     await room.localParticipant.publishTrack(
-      rtc.LocalAudioTrack.createAudioTrack("deepeval-user", this.source),
+      this.microphone,
       new rtc.TrackPublishOptions({
         source: rtc.TrackSource.SOURCE_MICROPHONE,
       }),
@@ -272,6 +315,7 @@ class Call {
     const steps = [
       () => this.audioReader?.cancel(),
       () => this.room.disconnect(),
+      () => this.microphone?.close?.(),
       () => this.source.close(),
     ];
     for (const step of steps) {
@@ -283,10 +327,10 @@ class Call {
     }
   }
 
-  private end(): void {
+  private end(reason?: string): void {
     clearTimeout(this.turnEndTimer);
     this.setEnded();
-    this.handlers.onCallEnd();
+    this.handlers.onCallEnd(reason);
   }
 
   /** A room can also have observers, or another agent. */
@@ -302,13 +346,15 @@ class Call {
     participant: LiveKit.Participant,
   ): void {
     if (
-      this.agent ||
+      this.agentTrack ||
+      (this.agent && this.agent.identity !== participant.identity) ||
       track.kind !== this.rtc.TrackKind.KIND_AUDIO ||
       publication.name === BACKGROUND_AUDIO_TRACK ||
       !this.isAgent(participant)
     )
       return;
     this.agent = participant;
+    this.agentTrack = track;
     const state = participant.attributes?.[AGENT_STATE_ATTRIBUTE];
     if (state) this.setAgentState(state);
     this.audioReader = new this.rtc.AudioStream(track, {
@@ -341,13 +387,20 @@ class Call {
     if (!isCaller) this.openTranscripts++;
     try {
       const text = (await reader.readAll()).trim();
-      // Anything else is revised as the speaker goes on.
-      const isFinal =
-        reader.info.attributes?.[TRANSCRIPTION_FINAL_ATTRIBUTE] === "true";
-      if (!text || !isFinal) return;
+      if (!text) return;
+      const { streamId, attributes = {} } = reader.info;
       if (isCaller) {
-        this.handlers.onHeard(text);
+        // Anything else is revised as the caller goes on.
+        if (attributes[TRANSCRIPTION_FINAL_ATTRIBUTE] === "true")
+          this.handlers.onHeard(text);
       } else {
+        // The agent's is one stream, which is final once it ends. What it says
+        // about that comes too late for LiveKit to pass on.
+        const segment = attributes[TRANSCRIPTION_SEGMENT_ATTRIBUTE] ?? streamId;
+        if (segment !== undefined) {
+          if (this.segmentsRead.has(segment)) return;
+          this.segmentsRead.add(segment);
+        }
         this.saidSomething = true;
         this.handlers.onSaid(text);
       }

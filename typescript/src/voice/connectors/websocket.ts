@@ -25,6 +25,9 @@ export interface BaseWebSocketConnectorOptions
   trailingSilenceMs?: number;
 }
 
+/** How a socket is closed on purpose, with or without a code. */
+const NORMAL_CLOSE_CODES = [1000, 1001, 1005];
+
 /** A message from the agent, once understood. */
 export interface InboundMessage extends Omit<AgentEvent, "receivedAt"> {
   /** The session is set up. */
@@ -47,6 +50,8 @@ export abstract class BaseWebSocketConnector extends StreamingConnector {
   private socket?: WebSocket;
   /** Half a sample, when a message ended in the middle of one. */
   private halfSample = Buffer.alloc(0);
+  /** Counts what the caller says, for the silence after one to give way. */
+  private utterances = 0;
 
   constructor(options: BaseWebSocketConnectorOptions = {}) {
     super(options);
@@ -85,13 +90,21 @@ export abstract class BaseWebSocketConnector extends StreamingConnector {
     this.sendSampleRate = this.sampleRate;
     this.receiveRate = this.sampleRate;
     const name = this.constructor.name;
+    const headers = this.headers();
+    for (const [header, value] of Object.entries(headers ?? {}))
+      if (/[^\t\x20-\x7e\x80-\xff]/.test(value))
+        // The error for sending it would have the value in it.
+        throw new DeepEvalError(
+          `The '${header}' header of ${name} has a character in it that headers can't have, such as a line break.`,
+        );
     const url = await this.resolveUrl();
     const socket = new (WebSocket as unknown as NodeWebSocket)(url, {
-      headers: this.headers(),
+      headers,
     });
     socket.binaryType = "arraybuffer";
     this.socket = socket;
 
+    let isReady = false;
     try {
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(
@@ -105,8 +118,12 @@ export abstract class BaseWebSocketConnector extends StreamingConnector {
         );
         const settle = (error?: Error) => {
           clearTimeout(timer);
-          if (error) reject(error);
-          else resolve();
+          if (error) {
+            reject(error);
+          } else {
+            isReady = true;
+            resolve();
+          }
         };
         socket.onopen = () => {
           this.initialMessages().forEach((message) => this.send(message));
@@ -131,12 +148,20 @@ export abstract class BaseWebSocketConnector extends StreamingConnector {
             ),
           );
         socket.onclose = ({ code, reason }) => {
+          const why = [code, reason].filter(Boolean).join(": ");
           settle(
             new DeepEvalError(
-              `${name} was disconnected (${[code, reason].filter(Boolean).join(": ")}). Check the agent's address and your credentials.`,
+              `${name} was disconnected (${why}). Check the agent's address and your credentials.`,
             ),
           );
-          if (this.socket === socket) this.endCall();
+          if (this.socket !== socket || !isReady) return;
+          if (NORMAL_CLOSE_CODES.includes(code)) {
+            this.endCall();
+          } else if (!this.callEnded) {
+            const lost = `The connection to the agent was lost (${why})`;
+            logger.warning(`${lost}.`);
+            this.endCall(lost);
+          }
         };
       });
     } catch (error) {
@@ -171,31 +196,42 @@ export abstract class BaseWebSocketConnector extends StreamingConnector {
 
   protected async sendPcm(
     pcm: Pcm,
-    { isStopped, isInterruption }: SpeakingOptions = {},
+    { isStopped }: SpeakingOptions = {},
   ): Promise<SentAudio> {
     const sampleRate = this.sendSampleRate;
+    const utterance = ++this.utterances;
     const pacer = new RealTimePacer();
-    const sendAll = async (part: Pcm) => {
+    /** Whether all of it was sent. */
+    const sendAll = async (part: Pcm, isOver: () => boolean) => {
       for (const frame of framesOf(part)) {
         await pacer.next();
-        if (this.callEnded || isStopped?.()) return;
+        if (this.callEnded || isOver()) return false;
         this.send(this.encodeAudio(samplesToBytes(frame)));
       }
+      return true;
     };
     const startedAt = now();
     const samples = resample(pcm, sampleRate);
-    await sendAll({ samples, sampleRate });
-    const speechEndedAt = isStopped?.()
-      ? now()
-      : startedAt + samples.length / sampleRate;
-    if (!isInterruption)
-      await sendAll(silence(this.trailingSilenceMs / 1000, sampleRate));
+    const isSaid = await sendAll(
+      { samples, sampleRate },
+      () => isStopped?.() ?? false,
+    );
+    const speechEndedAt = isSaid
+      ? startedAt + samples.length / sampleRate
+      : now();
+    // As from a microphone that stays on. Not waited for, since the agent can
+    // answer during it.
+    void sendAll(
+      silence(this.trailingSilenceMs / 1000, sampleRate),
+      () => utterance !== this.utterances,
+    ).catch((error) => logger.debug(`Couldn't send silence: ${error}`));
     return { startedAt, speechEndedAt };
   }
 
   async disconnect(): Promise<void> {
     const { socket } = this;
     this.socket = undefined;
+    this.utterances++;
     socket?.close();
   }
 }
@@ -218,6 +254,12 @@ export interface WebSocketConnectorOptions
   receiveProviderTranscriptKey?: string;
   /** The message type that means the agent is done. */
   turnCompleteType?: string;
+  /**
+   * The message type that means the agent stopped because it was interrupted. An
+   * agent that sends its audio faster than it plays needs one, or the rest of
+   * what it sent is taken as still being heard.
+   */
+  interruptedType?: string;
   /** Where a message's type is. Defaults to `type`. */
   typeKey?: string;
   /** Sent once connected. */
@@ -275,17 +317,17 @@ export class WebSocketConnector extends BaseWebSocketConnector {
       const value = key ? readPath(message, key) : undefined;
       return typeof value === "string" && value ? value : undefined;
     };
+    const type = readPath(message, options.typeKey ?? "type");
+    const isType = (expected?: string) =>
+      (expected !== undefined && type === expected) || undefined;
     const audio = text(options.receiveAudioKey ?? "audio");
     return {
       ready,
       audio: audio ? this.readAudio(Buffer.from(audio, "base64")) : undefined,
       transcript: text(options.receiveTranscriptKey),
       providerTranscript: text(options.receiveProviderTranscriptKey),
-      turnComplete:
-        (options.turnCompleteType !== undefined &&
-          readPath(message, options.typeKey ?? "type") ===
-            options.turnCompleteType) ||
-        undefined,
+      turnComplete: isType(options.turnCompleteType),
+      interrupted: isType(options.interruptedType),
     };
   }
 }

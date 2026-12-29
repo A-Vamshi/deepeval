@@ -9,8 +9,6 @@ import {
 export interface SpeakingOptions {
   /** Checked as it's sent, to stop partway. */
   isStopped?: () => boolean;
-  /** Said over the agent, so with no silence after it to say it's done. */
-  isInterruption?: boolean;
 }
 
 export interface SentAudio {
@@ -99,19 +97,20 @@ export class Playback {
       this.playedUntil = now();
       return;
     }
-    const { audio, turnComplete, callEnded, ...text } = event;
-    this.waiting.push(text);
+    const { audio, turnComplete, callEnded, receivedAt, ...text } = event;
+    if (Object.values(text).some((value) => value !== undefined))
+      this.waiting.push({ ...text, receivedAt });
     const size = Math.max(1, Math.floor((this.sampleRate * FRAME_MS) / 1000));
     for (let from = 0; audio && from < audio.length; from += size) {
       const frame = audio.subarray(from, from + size);
-      const startsAt = Math.max(this.playedUntil, event.receivedAt);
+      const startsAt = Math.max(this.playedUntil, receivedAt);
       this.playedUntil = startsAt + frame.length / this.sampleRate;
       this.waiting.push({ audio: frame, receivedAt: startsAt });
     }
     // After the audio it came with, which was the last of it.
     if (turnComplete || callEnded)
       this.waiting.push({
-        receivedAt: event.receivedAt,
+        receivedAt,
         turnComplete,
         callEnded,
       });

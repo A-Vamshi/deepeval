@@ -403,6 +403,7 @@ export class ConversationSimulator {
     const threadId = randomUUID();
     const turns: Turn[] = [...(golden.turns ?? [])];
     const channel = this.openChannel(golden, threadId, run);
+    const unused: Promise<unknown>[] = [];
     const streamUuid = run.stream?.conversationStarted(golden, index);
     const metadata: Record<string, any> = { ...golden.additionalMetadata };
     if (golden.persona) metadata.Persona = golden.persona.characteristics;
@@ -418,9 +419,17 @@ export class ConversationSimulator {
         channel,
         metadata,
         streamUuid,
+        unused,
       });
+      // Its last words, said before it hung up.
+      if (channel.hasEnded && (await channel.catchUp(turns))) {
+        if (streamUuid) run.stream?.turnAdded(streamUuid, turns);
+        await this.notifyTurn(run, turns, index);
+      }
     } finally {
       await channel.close();
+      // They're paid for, so they're part of what the run cost.
+      await Promise.allSettled(unused);
     }
     if (turns.length === 0)
       throw new Error(
@@ -463,6 +472,8 @@ export class ConversationSimulator {
     channel: AgentChannel;
     metadata: Record<string, any>;
     streamUuid?: string;
+    /** What was asked of the model ahead of time, and may not be needed. */
+    unused: Promise<unknown>[];
   }): Promise<void> {
     const { golden, index, run, threadId, turns, channel, metadata } =
       conversation;
@@ -476,7 +487,7 @@ export class ConversationSimulator {
 
     const hasEnded = () => {
       if (!channel.hasEnded) return false;
-      metadata["Stop reason"] = "The agent ended the call";
+      metadata["Stop reason"] = channel.endReason ?? "The agent ended the call";
       return true;
     };
     const turnAdded = () => {
@@ -504,6 +515,7 @@ export class ConversationSimulator {
       // Awaited below. This only keeps a failure from being reported as unhandled
       // while the check is still running, or after it has stopped the call.
       ahead?.catch(() => {});
+      if (ahead) conversation.unused.push(ahead);
 
       if (
         await this.shouldStop(run, {
@@ -547,7 +559,10 @@ export class ConversationSimulator {
       const startedAt = performance.now();
       const before = turns.length;
       const userTurns = countUserTurns(turns);
-      const reply = await channel.exchange(turns);
+      const reply = await channel.exchange(
+        turns,
+        holdTimeout && Math.max(0, holdTimeout - silentSeconds),
+      );
       const interruptions = countUserTurns(turns) - userTurns;
       if (interruptions > 0) {
         simulated += interruptions;

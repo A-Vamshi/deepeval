@@ -30,6 +30,8 @@ const logger = getLogger("deepeval.simulator.voice");
 const GREETING_TIMEOUT_S = 15;
 /** Sent when the caller says nothing, to a connector that can't just listen. */
 const SILENCE_S = 1;
+/** An agent that keeps talking is interrupted by what the caller has to say. */
+const MAX_ABSORBED = 5;
 
 /** The calls of one `simulate()`. */
 export class VoiceRun {
@@ -53,9 +55,10 @@ export class VoiceRun {
     let name = golden.name
       ? safeFolderName(golden.name)
       : `conversation-${index}`;
-    // Goldens can share a name, and would then overwrite each other.
-    if (this.folders.has(name)) name = `${name}-${index}`;
-    this.folders.add(name);
+    // Goldens can share a name, and would then overwrite each other. Some file
+    // systems don't tell cases apart.
+    while (this.folders.has(name.toLowerCase())) name = `${name}-${index}`;
+    this.folders.add(name.toLowerCase());
     return path.join(this.folder, name);
   }
 }
@@ -68,6 +71,9 @@ export class VoiceChannel implements AgentChannel {
   private connectedAt = 0;
   private readonly interrupter?: Interrupter;
   private line?: VoiceLine;
+  /** The golden's own turns, whose audio isn't from this call. */
+  private readonly earlier: WeakSet<Turn>;
+  private readonly unused: Promise<unknown>[] = [];
 
   constructor(
     private readonly run: VoiceRun,
@@ -80,6 +86,7 @@ export class VoiceChannel implements AgentChannel {
   ) {
     this.connector = run.config.makeConnector();
     this.persona = golden.persona;
+    this.earlier = new WeakSet(golden.turns);
     const behavior = this.persona?.interruptionBehavior;
     if (behavior && !this.persona?.muted)
       this.interrupter = new Interrupter(behavior);
@@ -87,6 +94,10 @@ export class VoiceChannel implements AgentChannel {
 
   get hasEnded(): boolean {
     return this.connector.callEnded;
+  }
+
+  get endReason(): string | undefined {
+    return this.connector.endReason;
   }
 
   async open(): Promise<void> {
@@ -107,6 +118,7 @@ export class VoiceChannel implements AgentChannel {
       // Must not hide why the call ended, if that was an error.
       logger.warning(`Couldn't hang up cleanly: ${error}`);
     }
+    await Promise.allSettled(this.unused);
   }
 
   async listenForGreeting(turns: Turn[]): Promise<void> {
@@ -125,7 +137,12 @@ export class VoiceChannel implements AgentChannel {
     return this.absorb(turns, turns.length);
   }
 
-  async exchange(turns: Turn[]): Promise<Turn> {
+  async exchange(turns: Turn[], patienceS?: number): Promise<Turn> {
+    this.connector.patienceS = patienceS;
+    const { content, audio: said, metadata } = turns[turns.length - 1];
+    // The agent talked through an interruption, so the caller says it again.
+    if (metadata?.barge_in && said)
+      turns.push(new Turn({ role: "user", content }));
     // A golden's own last turn isn't spoken by a muted caller either.
     const text = this.persona?.muted ? "" : turns[turns.length - 1].content;
     const interjection = this.interrupter?.cutsInNext
@@ -133,11 +150,13 @@ export class VoiceChannel implements AgentChannel {
       : undefined;
     // Awaited once it's needed, which a failure before then would beat it to.
     interjection?.catch(() => {});
+    if (interjection) this.unused.push(interjection);
     const audio = text.trim()
       ? await this.synthesize(text)
       : await this.silence();
     // Speaking takes time to prepare, and the agent may have filled it.
-    await this.absorb(turns, turns.length - 1);
+    for (let i = 0; i < MAX_ABSORBED; i++)
+      if (!(await this.absorb(turns, turns.length - 1))) break;
     // Replaced rather than changed, since it can be one of the golden's turns.
     const last = turns.length - 1;
     turns[last] = new Turn({ ...turns[last], audio });
@@ -149,7 +168,7 @@ export class VoiceChannel implements AgentChannel {
         audio,
         interjection,
       );
-    const reply = await this.say(audio);
+    const reply = await this.say(audio, turns[last]);
     if (!this.hasEnded || reply.content || reply.audio) turns.push(reply);
     return reply;
   }
@@ -161,11 +180,16 @@ export class VoiceChannel implements AgentChannel {
     audio: Audio,
     interjection: Promise<Interjection | undefined> | undefined,
   ): Promise<Turn> {
-    if (this.hasEnded) return new Turn({ role: "assistant", content: "" });
+    const userTurn = turns[turns.length - 1];
+    if (this.hasEnded) {
+      userTurn.audio = undefined;
+      return new Turn({ role: "assistant", content: "" });
+    }
     const { startedAt, speechEndedAt, cutOff } = await line.say(
       await readPcm(audio),
     );
     audio.startTime = this.inCall(startedAt);
+    await this.keepSpoken(userTurn, speechEndedAt - startedAt);
     const reply = await hearInterruptibly({
       line,
       interrupter,
@@ -173,6 +197,7 @@ export class VoiceChannel implements AgentChannel {
       askedAt: speechEndedAt,
       cutOff,
       interjection,
+      patienceS: this.connector.patienceS,
       transcribe: (pcm) => this.transcribe(toAudio(pcm)),
       inCall: (at) => this.inCall(at),
     });
@@ -210,9 +235,10 @@ export class VoiceChannel implements AgentChannel {
     index: number,
   ): Promise<void> {
     testCase.voice = true;
+    const turns = testCase.turns.filter((turn) => !this.earlier.has(turn));
     if (this.run.config.recordCall) {
       try {
-        const recording = await renderCall(testCase.turns, "stereo");
+        const recording = await renderCall(turns, "stereo");
         if (recording)
           testCase.audio = Audio.fromBytes(recording, {
             mimeType: "audio/wav",
@@ -226,18 +252,37 @@ export class VoiceChannel implements AgentChannel {
       await saveConversationAudio(
         testCase,
         folder,
-        this.run.config.combineAudioFiles,
+        this.run.config.combineAudioFiles ? turns : undefined,
       );
   }
 
+  /** Drop what the caller never got to say, as the call ended. */
+  private async keepSpoken(turn: Turn, seconds: number): Promise<void> {
+    if (!this.hasEnded || !turn.audio) return;
+    const pcm = await readPcm(turn.audio);
+    const samples = pcm.samples.slice(
+      0,
+      Math.max(0, Math.ceil(seconds * pcm.sampleRate)),
+    );
+    if (samples.length === pcm.samples.length) return;
+    turn.audio =
+      samples.length > 0
+        ? toAudio({ ...pcm, samples }, turn.audio.startTime)
+        : undefined;
+  }
+
   /** Say `audio` to the agent, and return its reply as a turn. */
-  private async say(audio: Audio): Promise<Turn> {
+  private async say(audio: Audio, userTurn?: Turn): Promise<Turn> {
     const before = now();
     const reply = await this.connector.exchangeTurn(audio);
-    audio.startTime = this.inCall(reply.inputStartedAt ?? before);
+    const { inputStartedAt = before, inputEndedAt } = reply;
+    audio.startTime = this.inCall(inputStartedAt);
+    if (userTurn && inputEndedAt !== undefined)
+      await this.keepSpoken(userTurn, inputEndedAt - inputStartedAt);
 
-    const hasSpeech = reply.audio
-      ? hasSound(await readPcm(reply.audio), this.connector.silenceThresholdRms)
+    const spoken = reply.audio && (await readPcm(reply.audio));
+    const hasSpeech = spoken
+      ? hasSound(spoken, this.connector.silenceThresholdRms)
       : false;
     if (!hasSpeech && !reply.transcript) {
       if (!this.hasEnded) this.warnSilent();
@@ -247,17 +292,21 @@ export class VoiceChannel implements AgentChannel {
         providerTranscript: reply.providerTranscript,
       });
     }
-    if (reply.audio)
-      reply.audio.startTime = this.inCall(
-        reply.audioStartedAt ??
-          before + (audio.duration ?? 0) + (reply.latencyMs ?? 0) / 1000,
+    // A copy, as an agent in this process can return the same one every time.
+    const replyAudio =
+      spoken &&
+      toAudio(
+        spoken,
+        this.inCall(
+          reply.audioStartedAt ??
+            before + (audio.duration ?? 0) + (reply.latencyMs ?? 0) / 1000,
+        ),
       );
     return new Turn({
       role: "assistant",
       // Silence isn't transcribed: models hear words in it.
-      content:
-        reply.transcript || (await this.transcribe(reply.audio as Audio)),
-      audio: reply.audio,
+      content: reply.transcript || (await this.transcribe(replyAudio as Audio)),
+      audio: replyAudio,
       latencyMs: reply.latencyMs,
       providerTranscript: reply.providerTranscript,
     });
@@ -284,7 +333,14 @@ export class VoiceChannel implements AgentChannel {
     const previous = turns[at - 1];
     // Nobody spoke in between, so it's the same turn after a pause.
     if (previous?.role === "assistant")
-      turns[at - 1] = await continueTurn(previous, content, audio);
+      turns[at - 1] = await continueTurn(
+        // The golden's own audio isn't from this call.
+        this.earlier.has(previous)
+          ? new Turn({ ...previous, audio: undefined })
+          : previous,
+        content,
+        audio,
+      );
     else {
       this.interrupter?.replyBegan();
       turns.splice(at, 0, new Turn({ role: "assistant", content, audio }));

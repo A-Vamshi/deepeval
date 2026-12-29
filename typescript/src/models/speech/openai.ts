@@ -7,13 +7,15 @@ import {
 } from "@/models/speech/base";
 import { requireApiKey } from "@/models/utils";
 import { Audio } from "@/test-case/audio";
+import { readPcm, secondsOf } from "@/voice/pcm";
 
 /** USD per million characters. */
 const TTS_PRICES: Record<string, number> = {
   "tts-1": 15,
   "tts-1-hd": 30,
-  "gpt-4o-mini-tts": 12,
 };
+/** USD per minute of speech, by OpenAI's own estimate. It's billed by token. */
+const TTS_MINUTE_PRICES: Record<string, number> = { "gpt-4o-mini-tts": 0.015 };
 /** USD per million tokens, in and out. */
 const STT_TOKEN_PRICES: Record<string, [number, number]> = {
   "gpt-4o-transcribe": [6, 10],
@@ -77,15 +79,23 @@ export class OpenAITTSModel extends DeepEvalBaseTTS {
         instructions: this.options.instructions,
       }),
     });
-    const price = TTS_PRICES[this.model];
-    return {
-      audio: Audio.fromBytes(new Uint8Array(await response.arrayBuffer()), {
+    const audio = Audio.fromBytes(
+      new Uint8Array(await response.arrayBuffer()),
+      {
         mimeType: "audio/wav",
         encoding: "wav",
         sampleRate: this.sampleRate,
-      }),
-      cost: price === undefined ? null : (text.length / PER_MILLION) * price,
-    };
+      },
+    );
+    return { audio, cost: await this.costOf(text, audio) };
+  }
+
+  private async costOf(text: string, audio: Audio): Promise<number | null> {
+    const price = TTS_PRICES[this.model];
+    if (price !== undefined) return (text.length / PER_MILLION) * price;
+    const minutePrice = TTS_MINUTE_PRICES[this.model];
+    if (minutePrice === undefined) return null;
+    return (secondsOf(await readPcm(audio)) / 60) * minutePrice;
   }
 
   getModelName(): string {

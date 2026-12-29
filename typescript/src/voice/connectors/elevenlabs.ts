@@ -37,7 +37,13 @@ export interface ElevenLabsConnectorOptions
   dynamicVariables?: Record<string, unknown>;
 }
 
-/** An ElevenLabs agent. */
+/**
+ * An ElevenLabs agent.
+ *
+ * It only says when it's done if its `agent_response_complete` client event is
+ * turned on. Otherwise a pause ends its turn, such as for a tool that runs on
+ * their side, which a `turnDetection` of `patient` allows for.
+ */
 export class ElevenLabsConnector extends BaseWebSocketConnector {
   private readonly options: ElevenLabsConnectorOptions;
   private readonly host: string;
@@ -84,8 +90,16 @@ export class ElevenLabsConnector extends BaseWebSocketConnector {
 
   protected async resolveUrl(): Promise<string> {
     const query = `agent_id=${encodeURIComponent(this.options.agentId)}`;
-    const apiKey = this.options.apiKey ?? getSettings().ELEVENLABS_API_KEY;
+    const apiKey = (
+      this.options.apiKey ?? getSettings().ELEVENLABS_API_KEY
+    )?.trim();
     if (!apiKey) return `wss://${this.host}/v1/convai/conversation?${query}`;
+
+    // The error for sending it would have the key in it.
+    if (!/^[\x21-\x7e]+$/.test(apiKey))
+      throw new DeepEvalError(
+        "The ElevenLabs API key has a character in it that keys can't have, such as a space or a curly quote.",
+      );
 
     // A private agent is reached through a URL signed for one conversation.
     const response = await fetch(
@@ -137,9 +151,21 @@ export class ElevenLabsConnector extends BaseWebSocketConnector {
         return { audio: this.readAudio(Buffer.from(audio, "base64")) };
       }
       case "agent_response":
+        // One turn can have several, such as before and after a tool call.
         return {
-          transcript: message.agent_response_event?.agent_response?.trim(),
+          transcriptSegment:
+            message.agent_response_event?.agent_response?.trim(),
         };
+      case "agent_response_correction":
+        return {
+          transcriptCorrection:
+            message.agent_response_correction_event?.corrected_agent_response?.trim(),
+        };
+      case "client_error":
+        logger.warning(
+          `ElevenLabs reported an error: ${message.error_event?.message ?? JSON.stringify(message.error_event)}`,
+        );
+        return undefined;
       case "user_transcript":
         return {
           providerTranscript:
@@ -217,22 +243,24 @@ export class ElevenLabsConnector extends BaseWebSocketConnector {
   }
 }
 
+/** ElevenLabs only takes a result as text. */
 function toolResult(
   id: string | undefined,
   result: unknown,
   isError: boolean,
 ): string {
-  const message = {
+  let text: string | undefined;
+  try {
+    text = typeof result === "string" ? result : JSON.stringify(result);
+  } catch {
+    // Such as an object that contains itself.
+  }
+  return JSON.stringify({
     type: "client_tool_result",
     tool_call_id: id,
-    result,
+    result: text ?? String(result),
     is_error: isError,
-  };
-  try {
-    return JSON.stringify(message);
-  } catch {
-    return JSON.stringify({ ...message, result: String(result) });
-  }
+  });
 }
 
 async function withTimeout<T>(

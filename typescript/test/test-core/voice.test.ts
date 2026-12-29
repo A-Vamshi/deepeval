@@ -4,6 +4,7 @@ import * as path from "path";
 import { ConversationalGolden, Persona } from "@/dataset";
 import { personaFromRecord, serializePersona } from "@/dataset/persona";
 import { DeepEvalBaseLLM, DeepEvalBaseSTT, DeepEvalBaseTTS } from "@/models";
+import { initializeTtsModel } from "@/models/speech";
 import { ConversationSimulator } from "@/simulate";
 import { Audio, Turn } from "@/test-case";
 import {
@@ -38,6 +39,72 @@ import {
   type AgentEvent,
   type ListenOptions,
 } from "@/voice/turn";
+
+/** Stands in for LiveKit, which isn't installed. */
+const mockLiveKit = {
+  room: undefined as any,
+  track: { kind: 1 } as any,
+};
+jest.mock(
+  "@livekit/rtc-node",
+  () => {
+    class Room {
+      remoteParticipants = new Map();
+      localParticipant?: object;
+      handlers: Record<string, (...args: any[]) => void> = {};
+      onText?: (reader: object, sender: object) => void;
+      on(event: string, handler: (...args: any[]) => void) {
+        this.handlers[event] = handler;
+      }
+      registerTextStreamHandler(_topic: string, handler: any) {
+        this.onText = handler;
+      }
+      async connect(_url: string, token: string) {
+        mockLiveKit.room = this;
+        this.localParticipant = {
+          identity: token,
+          publishTrack: async () => {},
+        };
+        const agent = { identity: "agent", kind: 4, attributes: {} };
+        setTimeout(
+          () =>
+            this.handlers.trackSubscribed(
+              mockLiveKit.track,
+              { name: "voice" },
+              agent,
+            ),
+          0,
+        );
+      }
+      async disconnect() {}
+    }
+    class AudioSource {
+      async captureFrame() {}
+      async waitForPlayout() {}
+      async close() {}
+    }
+    class AudioStream {
+      constructor(track: any) {
+        return new ReadableStream({
+          start: (controller) => (track.controller = controller),
+        });
+      }
+    }
+    return {
+      Room,
+      AudioSource,
+      AudioStream,
+      AudioFrame: class {},
+      TrackPublishOptions: class {},
+      LocalAudioTrack: { createAudioTrack: () => ({}) },
+      TrackSource: { SOURCE_MICROPHONE: 2 },
+      TrackKind: { KIND_AUDIO: 1 },
+      ParticipantKind: { AGENT: 4 },
+      DisconnectReason: { 3: "SERVER_SHUTDOWN", 5: "ROOM_DELETED" },
+    };
+  },
+  { virtual: true },
+);
 
 const RATE = 8000;
 const FRAME = RATE / 50;
@@ -336,6 +403,12 @@ class FakeLine extends StreamingConnector {
   hangUp() {
     this.endCall();
   }
+  lose(reason: string) {
+    this.endCall(reason);
+  }
+  hearAt(receivedAt: number, ms: number) {
+    this.events.push({ receivedAt, audio: sound(ms) });
+  }
   async connect() {
     this.resetCall();
     this.sent = [];
@@ -556,6 +629,80 @@ describe("a voice simulation", () => {
     });
   });
 
+  test("the agent's last words before it hangs up are kept", async () => {
+    const line = new FakeLine();
+    line.onSend = (call) => {
+      call.speak("reply");
+      setTimeout(() => {
+        call.speak("goodbye");
+        call.hangUp();
+      }, 450);
+    };
+    const { conversation } = await simulate(
+      line,
+      {},
+      {
+        args: { maxUserSimulations: 9 },
+        // Longer than it takes the agent to say so.
+        options: {
+          stoppingController: () =>
+            new Promise((done) => setTimeout(() => done(undefined), 600)),
+        },
+      },
+    );
+    expect(conversation.turns.map(({ content }) => content)).toEqual([
+      "hello",
+      "reply goodbye",
+    ]);
+  });
+
+  test("a call that's cut off isn't taken for a hang-up", async () => {
+    const line = new FakeLine();
+    line.onSend = (call) => call.lose("connection reset");
+    const { conversation } = await simulate(line);
+    expect(conversation.metadata?.["Stop reason"]).toBe("connection reset");
+  });
+
+  test("an agent can return the same audio every time", async () => {
+    const reply = toAudio(pcm(40));
+    const { conversation } = await simulate(
+      new CallbackVoiceConnector(() => reply, { sampleRate: RATE }),
+    );
+    const [, first, , second] = conversation.turns;
+    expect(second.audio?.startTime).toBeGreaterThan(
+      first.audio?.startTime as number,
+    );
+    expect(reply.startTime).toBeUndefined();
+  });
+
+  test("the golden's own audio isn't part of the call's recording", async () => {
+    const earlier = [
+      new Turn({ role: "user", content: "a", audio: toAudio(pcm(5000), 0) }),
+      new Turn({
+        role: "assistant",
+        content: "b",
+        // Can't be mixed either.
+        audio: Audio.fromBytes(Buffer.from("ID3"), { mimeType: "audio/mpeg" }),
+      }),
+    ];
+    const { conversation } = await simulate(
+      new CallbackVoiceConnector(() => toAudio(pcm(40)), { sampleRate: RATE }),
+      {},
+      {
+        config: { recordCall: true },
+        args: {
+          maxUserSimulations: 1,
+          conversationalGoldens: [
+            new ConversationalGolden({ scenario: "x", turns: earlier }),
+          ],
+        },
+      },
+    );
+    expect(conversation.turns).toHaveLength(4);
+    const recording = decodeWav(await conversation.audio!.getBytes());
+    expect(recording.samples.length / RATE).toBeLessThan(2);
+  });
+
   test("a muted caller sends silence, and hangs up on silence", async () => {
     const line = new FakeLine();
     line.onSend = () => {};
@@ -639,6 +786,44 @@ describe("a voice simulation", () => {
       expect(reply.interrupted).toBeUndefined();
     });
 
+    test("hears a reply out that began before it was listened for", async () => {
+      class Answers extends FakeLine {
+        protected async sendPcm({ samples }: Pcm) {
+          this.sent.push(samples);
+          const startedAt = now();
+          // Heard only now, but said over the last while.
+          for (let i = 0; i < 40; i++) this.hearAt(startedAt + i * 0.02, 20);
+          await new Promise((done) => setTimeout(done, 700));
+          return { startedAt, speechEndedAt: startedAt };
+        }
+      }
+      const { conversation } = await simulate(
+        new Answers({ maxTurnTimeoutS: 3 }),
+        { interruptionBehavior: { every: 50 } },
+        { args: { maxUserSimulations: 1 } },
+      );
+      expect(conversation.turns).toHaveLength(2);
+      expect(conversation.turns[1].audio?.duration).toBeCloseTo(0.8);
+    });
+
+    test("says it again to an agent that talked through it", async () => {
+      const { conversation } = await simulate(
+        talkative((line) => {
+          if (line.sent.length === 3) line.speak("yes?");
+        }),
+        persona(),
+        { args: { maxUserSimulations: 3 } },
+      );
+      const [, , interruption, repeat, reply] = conversation.turns;
+      expect(interruption.metadata?.barge_in).toBe(true);
+      expect(repeat).toMatchObject({ role: "user", content: "wait" });
+      expect(repeat.metadata).toBeUndefined();
+      expect(repeat.audio?.startTime).toBeGreaterThan(
+        interruption.audio?.startTime as number,
+      );
+      expect(reply.content).toBe("yes?");
+    });
+
     test("backs off when the agent goes on", async () => {
       const { conversation } = await simulate(
         talkative(() => {}),
@@ -713,6 +898,22 @@ describe("a voice simulation", () => {
     });
   });
 
+  test("goldens whose names a file system can't tell apart have a folder each", async () => {
+    const conversationalGoldens = ["Refund", "a", "a-3", "a", "refund"].map(
+      (name) => new ConversationalGolden({ scenario: "x", name }),
+    );
+    await simulate(
+      new FakeLine(),
+      {},
+      {
+        args: { conversationalGoldens, maxUserSimulations: 1 },
+        config: { outputDir: folder },
+      },
+    );
+    const [run] = fs.readdirSync(folder);
+    expect(fs.readdirSync(path.join(folder, run))).toHaveLength(5);
+  });
+
   test("runs that start together don't overwrite each other", async () => {
     const run = () =>
       simulate(new FakeLine(), {}, { config: { outputDir: folder } });
@@ -763,6 +964,110 @@ describe("connectors", () => {
     expect(
       () => new LiveKitConnector({ url: "wss://x", token: "t" }),
     ).not.toThrow();
+  });
+
+  describe("a LiveKit call", () => {
+    const say = (sender: string, text: string, isFinal: boolean, id = text) =>
+      mockLiveKit.room.onText(
+        {
+          info: {
+            attributes: {
+              "lk.transcription_final": String(isFinal),
+              "lk.segment_id": id,
+            },
+          },
+          readAll: async () => text,
+        },
+        { identity: sender },
+      );
+    const connect = async () => {
+      const connector = new LiveKitConnector({
+        url: "wss://x",
+        token: "alice",
+      });
+      await connector.connect();
+      return connector;
+    };
+
+    test("knows who said what, and drops anyone else", async () => {
+      const connector = await connect();
+      const turn = connector.exchangeTurn(toAudio(pcm(40)));
+      await new Promise((done) => setTimeout(done, 20));
+      say("alice", "where is", false);
+      say("alice", "where is it?", true);
+      say("observer", "hm", true);
+      // An agent's text doesn't arrive marked as final.
+      say("agent", "On its way.", false, "1");
+      say("agent", "On its way.", true, "1");
+      mockLiveKit.track.controller.enqueue({
+        data: new Int16Array(48000 * 0.4).fill(5000),
+      });
+      expect(await turn).toMatchObject({
+        transcript: "On its way.",
+        providerTranscript: "where is it?",
+      });
+      await connector.disconnect();
+    });
+
+    test("tells a lost connection from a hang-up", async () => {
+      jest.spyOn(console, "error").mockImplementation(() => {});
+      const lost = await connect();
+      mockLiveKit.room.handlers.disconnected(3);
+      expect(lost.callEnded).toBe(true);
+      expect(lost.endReason).toContain("SERVER_SHUTDOWN");
+      const hungUp = await connect();
+      mockLiveKit.room.handlers.disconnected(5);
+      expect(hungUp.callEnded).toBe(true);
+      expect(hungUp.endReason).toBeUndefined();
+    });
+  });
+
+  test("a turn of an ElevenLabs agent can have several responses", async () => {
+    const connector = new ElevenLabsConnector({
+      agentId: "a",
+      clientTools: { lookup: () => ({ status: "shipped" }) },
+    }) as any;
+    const sent: string[] = [];
+    connector.send = (message: string) => sent.push(message);
+    const read = (message: object) =>
+      connector.decodeMessage(JSON.stringify(message));
+    expect(
+      read({
+        type: "agent_response",
+        agent_response_event: { agent_response: "Let me look." },
+      }),
+    ).toEqual({ transcriptSegment: "Let me look." });
+    read({
+      type: "client_tool_call",
+      client_tool_call: { tool_name: "lookup", tool_call_id: "1" },
+    });
+    await new Promise((done) => setTimeout(done, 5));
+    // It only takes text.
+    expect(JSON.parse(sent[0])).toMatchObject({
+      result: '{"status":"shipped"}',
+      is_error: false,
+    });
+  });
+
+  test("an error never has a key in it", async () => {
+    const connector = new ElevenLabsConnector({
+      agentId: "a",
+      apiKey: "sk_SECRET\n123",
+    });
+    const error = await connector.connect().catch((error) => error);
+    expect(error.message).toContain("API key");
+    expect(error.message).not.toContain("SECRET");
+  });
+
+  test("another provider's speech model isn't sent to OpenAI", () => {
+    process.env.USE_ELEVENLABS_TTS = "YES";
+    try {
+      expect(() => initializeTtsModel()).toThrow("USE_ELEVENLABS_TTS");
+      const own = new FakeTTS();
+      expect(initializeTtsModel(own)).toBe(own);
+    } finally {
+      delete process.env.USE_ELEVENLABS_TTS;
+    }
   });
 
   test("a WebSocket agent's messages are read by the keys given", () => {

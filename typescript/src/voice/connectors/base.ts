@@ -34,6 +34,8 @@ export interface ConnectorTurn {
   transcript?: string;
   /** What the agent heard the caller say. */
   providerTranscript?: string;
+  /** When the caller stopped, on the same clock. Early, if the call ended. */
+  inputEndedAt?: number;
   /** From the caller finishing to the agent starting. */
   latencyMs?: number;
   /** When the caller's audio began going out, from `performance.now()`, in seconds. */
@@ -50,6 +52,8 @@ export abstract class BaseVoiceConnector {
   /** Of the audio passed to {@link exchangeTurn}. */
   sampleRate = 24000;
   silenceThresholdRms = DEFAULT_SILENCE_RMS;
+  /** How long the caller waits for the agent to begin, if they'd hang up. */
+  patienceS?: number;
 
   /** Open the call. Everything that belongs to one call is set up here. */
   abstract connect(): Promise<void>;
@@ -61,6 +65,11 @@ export abstract class BaseVoiceConnector {
   /** Whether the agent has hung up. */
   get callEnded(): boolean {
     return false;
+  }
+
+  /** Why the call ended, when it isn't because the agent hung up. */
+  get endReason(): string | undefined {
+    return undefined;
   }
 
   /** False when the connector is tied to something calls can't share. */
@@ -112,6 +121,7 @@ export abstract class StreamingConnector extends BaseVoiceConnector {
   protected transcriptGraceS = 0;
   protected events = new AgentEventQueue();
   private ended = false;
+  private lostBecause?: string;
 
   constructor(options: StreamingConnectorOptions = {}) {
     super();
@@ -149,6 +159,10 @@ export abstract class StreamingConnector extends BaseVoiceConnector {
     return this.ended;
   }
 
+  override get endReason(): string | undefined {
+    return this.lostBecause;
+  }
+
   override get canListen(): boolean {
     return true;
   }
@@ -156,11 +170,14 @@ export abstract class StreamingConnector extends BaseVoiceConnector {
   protected resetCall(): void {
     this.events = new AgentEventQueue();
     this.ended = false;
+    this.lostBecause = undefined;
   }
 
-  protected endCall(): void {
+  /** `reason` is for when the agent didn't hang up. */
+  protected endCall(reason?: string): void {
     if (this.ended) return;
     this.ended = true;
+    this.lostBecause = reason;
     this.events.push({ receivedAt: now(), callEnded: true });
   }
 
@@ -192,8 +209,7 @@ export abstract class StreamingConnector extends BaseVoiceConnector {
         cutOff.forEach((event) => events.push(event));
         return { ...sent, cutOff: await this.hearOut(events, 0, 0) };
       },
-      interrupt: (pcm, isStopped) =>
-        this.sendPcm(pcm, { isStopped, isInterruption: true }),
+      interrupt: (pcm, isStopped) => this.sendPcm(pcm, { isStopped }),
     };
   }
 
@@ -229,10 +245,12 @@ export abstract class StreamingConnector extends BaseVoiceConnector {
 
   async exchangeTurn(audio: Audio): Promise<ConnectorTurn> {
     const input = await readPcm(audio);
-    if (this.callEnded) return {};
+    if (this.callEnded) return { inputStartedAt: now(), inputEndedAt: now() };
     const { sent, cutOff } = await this.say(input);
     const { startedAt, speechEndedAt } = sent;
-    let speech = await this.listen(this.maxTurnTimeoutS);
+    let speech = await this.listen(
+      Math.min(this.maxTurnTimeoutS, this.patienceS ?? Infinity),
+    );
     if (!speech.pcm && !speech.transcript && cutOff.length > 0) {
       // It had already said all it was going to.
       const { providerTranscript } = speech;
@@ -254,6 +272,7 @@ export abstract class StreamingConnector extends BaseVoiceConnector {
       latencyMs:
         latencyS === undefined ? undefined : Math.max(0, latencyS) * 1000,
       inputStartedAt: startedAt,
+      inputEndedAt: speechEndedAt,
       audioStartedAt: speech.startedAt,
     };
   }

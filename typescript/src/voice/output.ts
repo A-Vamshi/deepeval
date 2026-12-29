@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { getSettings } from "@/config/settings";
 import { isReadOnlyFileSystem } from "@/config/utils";
 import { getLogger } from "@/logger";
-import type { ConversationalTestCase } from "@/test-case";
+import type { ConversationalTestCase, Turn } from "@/test-case";
 import { renderCall } from "@/voice/timeline";
 
 const logger = getLogger("deepeval.voice.output");
@@ -58,13 +58,13 @@ export function createRunFolder(outputDir: string): string {
 }
 
 /**
- * Write a file for each turn and, with `combine`, one for the whole
- * conversation. A failure is only logged: the simulation itself has succeeded.
+ * Write a file for each turn and, with `callTurns`, one for the whole of the
+ * call they're from. A failure is only logged: the simulation itself has succeeded.
  */
 export async function saveConversationAudio(
   testCase: ConversationalTestCase,
   folder: string,
-  combine: boolean,
+  callTurns?: Turn[],
 ): Promise<void> {
   try {
     fs.mkdirSync(folder, { recursive: true });
@@ -85,8 +85,8 @@ export async function saveConversationAudio(
       written.add(name);
       write(name, await audio.getBytes());
     }
-    if (combine) {
-      const conversation = await renderCall(testCase.turns, "mono");
+    if (callTurns) {
+      const conversation = await renderCall(callTurns, "mono");
       if (conversation) write("conversation.wav", conversation);
     }
     if (testCase.audio)

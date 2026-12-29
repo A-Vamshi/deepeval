@@ -13,6 +13,9 @@ export interface AudioSource {
 export interface Track {
   kind?: number;
 }
+export interface LocalTrack extends Track {
+  close?(): Promise<void>;
+}
 export interface TrackPublication {
   name?: string;
   track?: Track;
@@ -26,17 +29,18 @@ export interface RemoteParticipant extends Participant {
   trackPublications: Map<string, TrackPublication>;
 }
 export interface TextStreamReader {
-  info: { attributes?: Record<string, string> };
+  info: { streamId?: string; attributes?: Record<string, string> };
   readAll(): Promise<string>;
 }
 
 export interface Room {
   remoteParticipants: Map<string, RemoteParticipant>;
   localParticipant?: {
+    identity: string;
     publishTrack(track: any, options: any): Promise<unknown>;
   };
   on(
-    event: "trackSubscribed",
+    event: "trackSubscribed" | "trackUnsubscribed",
     listener: (
       track: Track,
       publication: TrackPublication,
@@ -47,7 +51,7 @@ export interface Room {
     event: "participantDisconnected",
     listener: (participant: Participant) => void,
   ): unknown;
-  on(event: "disconnected", listener: () => void): unknown;
+  on(event: "disconnected", listener: (reason: number) => void): unknown;
   on(
     event: "participantAttributesChanged",
     listener: (
@@ -80,11 +84,13 @@ export interface Rtc {
     track: any,
     options: { sampleRate: number; numChannels: number },
   ) => ReadableStream<AudioFrame>;
-  LocalAudioTrack: { createAudioTrack(name: string, source: any): unknown };
+  LocalAudioTrack: { createAudioTrack(name: string, source: any): LocalTrack };
   TrackPublishOptions: new (options: { source: number }) => unknown;
   TrackSource: { SOURCE_MICROPHONE: number };
   TrackKind: { KIND_AUDIO: number };
   ParticipantKind: { AGENT: number };
+  /** Its names, by number. */
+  DisconnectReason?: Record<number, string>;
 }
 
 export interface AccessToken {

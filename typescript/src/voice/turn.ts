@@ -16,6 +16,8 @@ export interface AgentEvent {
   transcript?: string;
   /** The next part of what the agent said. */
   transcriptSegment?: string;
+  /** What the last part came down to, once the agent was cut off in it. */
+  transcriptCorrection?: string;
   /** What the agent heard the caller say. */
   providerTranscript?: string;
   turnComplete?: boolean;
@@ -96,6 +98,11 @@ const EXTRA_GAP_S = 0.5;
 const MIN_GAP_S = 1;
 /** How often to look again at whether the agent is held. */
 const HOLD_POLL_S = 0.1;
+/**
+ * How long an agent that says it's done without having spoken gets to say
+ * otherwise. It can be the end of its last turn, or of a tool call before it.
+ */
+export const EMPTY_TURN_GRACE_S = 5;
 
 /** Hear the agent's turn out. */
 export async function listen(
@@ -115,6 +122,8 @@ export async function listen(
   const readText = (event: AgentEvent) => {
     if (event.transcript) transcript = event.transcript;
     if (event.transcriptSegment) segments.push(event.transcriptSegment);
+    if (event.transcriptCorrection && segments.length > 0)
+      segments[segments.length - 1] = event.transcriptCorrection;
     if (event.providerTranscript) heard.push(event.providerTranscript);
   };
   const isVoiced = (audio: Int16Array) => rms(audio) >= silenceThresholdRms;
@@ -175,9 +184,7 @@ export async function listen(
     if (event.callEnded) break;
     if (event.turnComplete) {
       if (startedAt !== undefined || hasTranscript()) break;
-      // It ended without saying anything, or this is the end of its last turn
-      // arriving late. Give it a moment to say otherwise.
-      startDeadline = Math.min(startDeadline, now() + MIN_GAP_S);
+      startDeadline = Math.min(startDeadline, now() + EMPTY_TURN_GRACE_S);
     }
     if (
       endOfTurnSilenceMs !== undefined &&
