@@ -1,7 +1,7 @@
 import type { DeepEvalBaseEmbeddingModel } from "@/models";
 import { cosineSimilarity } from "@/models/embeddings";
+import { embedChunks } from "@/synthesizer/chunking/embed";
 import { sample } from "@/synthesizer/random";
-import { withoutAutomaticTracing } from "@/tracing/otel/setup";
 
 /** A context, and the documents it came from. */
 export interface SourcedContext {
@@ -45,6 +45,26 @@ export function validateMergeOptions({
 }
 
 /**
+ * What each context is about, as the average of its chunks. They can be too long
+ * to embed when joined.
+ */
+async function embedContexts(
+  contexts: SourcedContext[],
+  embedder: DeepEvalBaseEmbeddingModel,
+  chunkSize: number,
+): Promise<number[][]> {
+  const chunks = [...new Set(contexts.flatMap((context) => context.chunks))];
+  const vectors = await embedChunks(chunks, embedder, chunkSize);
+  const vectorOf = new Map(chunks.map((chunk, i) => [chunk, vectors[i]]));
+  return contexts.map((context) => {
+    const own = context.chunks.map((chunk) => vectorOf.get(chunk)!);
+    return own[0].map(
+      (_, i) => own.reduce((sum, vector) => sum + vector[i], 0) / own.length,
+    );
+  });
+}
+
+/**
  * Merge each context with the ones most like it from other documents. Each is
  * used once, so nothing is repeated across goldens.
  */
@@ -52,16 +72,14 @@ export async function mergeAcrossFiles(
   contexts: SourcedContext[],
   embedder: DeepEvalBaseEmbeddingModel,
   options: MergeOptions,
+  chunkSize = 1024,
 ): Promise<{ contexts: SourcedContext[]; underfilled: number }> {
   validateMergeOptions(options);
   const { targetFilesPerContext, maxFilesPerContext } = options;
   const files = new Set(contexts.flatMap(({ sourceFiles }) => sourceFiles));
   if (files.size < 2) return { contexts, underfilled: 0 };
 
-  const texts = contexts.map(({ chunks }) => chunks.join("\n"));
-  const embeddings = await withoutAutomaticTracing(() =>
-    embedder.embedTexts(texts),
-  );
+  const embeddings = await embedContexts(contexts, embedder, chunkSize);
   const most = Math.min(files.size, maxFilesPerContext);
   const merged: SourcedContext[] = [];
   const used = new Set<number>();

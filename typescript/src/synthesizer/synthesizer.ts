@@ -19,7 +19,7 @@ import {
   type Draft,
   type GoldenKind,
 } from "@/synthesizer/kinds";
-import { ModelCalls } from "@/synthesizer/model-calls";
+import { ModelCalls, scoreSchema } from "@/synthesizer/model-calls";
 import { SynthesizerProgress } from "@/synthesizer/progress";
 import { sample, weightedChoice } from "@/synthesizer/random";
 import { saveGoldens, type SaveGoldensOptions } from "@/synthesizer/save";
@@ -38,7 +38,10 @@ const DEFAULT_MAX_GOLDENS = 2;
 /** How many goldens to infer a style from. */
 const MAX_STYLE_EXAMPLES = 10;
 
-const feedbackSchema = z.object({ score: z.number(), feedback: z.string() });
+const feedbackSchema = z.object({
+  score: scoreSchema,
+  feedback: z.string().nullish(),
+});
 
 export interface SynthesizerOptions {
   /** Generates the goldens. Defaults to the model metrics use. */
@@ -109,8 +112,10 @@ export interface GenerateGoldensFromScratchOptions {
 }
 
 /** One call to a `generate` method. */
-interface Run {
+interface Run<G> {
   calls: ModelCalls;
+  /** Each golden as it's finished, so that a later failure doesn't lose it. */
+  keep: (golden: G) => G;
   progress: SynthesizerProgress;
   ask: Ask;
 }
@@ -130,9 +135,12 @@ const assertCount = (name: string, value: number) => {
 /** Generates goldens from documents, contexts, other goldens or nothing. */
 export class Synthesizer {
   readonly model: DeepEvalBaseLLM;
-  /** The single-turn goldens of the last generation. */
+  /**
+   * The single-turn goldens of the last generation. When it failed, the ones it
+   * had finished.
+   */
   syntheticGoldens: Golden[] = [];
-  /** The multi-turn goldens of the last generation. */
+  /** The same for multi-turn goldens. */
   syntheticConversationalGoldens: ConversationalGolden[] = [];
   /** What the last generation cost in USD, when the model's prices are known. */
   synthesisCost?: number;
@@ -161,6 +169,9 @@ export class Synthesizer {
       if (!(weight >= 0))
         throw new Error(`The weight of '${evolution}' must be 0 or more.`);
     }
+    if (!(Number.isInteger(this.numEvolutions) && this.numEvolutions >= 0))
+      throw new Error("`numEvolutions` must be a whole number, 0 or more.");
+    this.usableEvolutions(true);
   }
 
   // ==========================================
@@ -200,9 +211,10 @@ export class Synthesizer {
   /** More like these, in their style unless there's a `stylingConfig`. */
   async generateGoldensFromGoldens({
     goldens,
-    maxGoldensPerGolden,
+    maxGoldensPerGolden = DEFAULT_MAX_GOLDENS,
     includeExpectedOutput = true,
   }: GenerateGoldensFromGoldensOptions): Promise<Golden[]> {
+    assertCount("maxGoldensPerGolden", maxGoldensPerGolden);
     return this.keepSingleTurn(async (run) => {
       const styling =
         this.options.stylingConfig ??
@@ -265,11 +277,12 @@ export class Synthesizer {
    */
   async generateConversationalGoldensFromGoldens({
     goldens,
-    maxGoldensPerGolden,
+    maxGoldensPerGolden = DEFAULT_MAX_GOLDENS,
     includeExpectedOutcome = true,
   }: GenerateConversationalGoldensFromGoldensOptions): Promise<
     ConversationalGolden[]
   > {
+    assertCount("maxGoldensPerGolden", maxGoldensPerGolden);
     return this.keepMultiTurn(async (run) => {
       const styling =
         this.options.conversationalStylingConfig ??
@@ -302,7 +315,7 @@ export class Synthesizer {
   // ==========================================
 
   private async fromDocs<G>(
-    run: Run,
+    run: Run<G>,
     kind: GoldenKind<G>,
     options: FromDocsOptions,
     includeExpected: boolean,
@@ -343,7 +356,12 @@ export class Synthesizer {
       progress: run.progress,
     });
     if (config.allowCrossFileContexts) {
-      const merged = await mergeAcrossFiles(contexts, embedder, merge);
+      const merged = await mergeAcrossFiles(
+        contexts,
+        embedder,
+        merge,
+        config.chunkSize,
+      );
       contexts = merged.contexts;
       if (merged.underfilled > 0)
         run.progress.log(
@@ -364,7 +382,7 @@ export class Synthesizer {
   }
 
   private async fromContexts<G>(
-    run: Run,
+    run: Run<G>,
     kind: GoldenKind<G>,
     options: FromContextsOptions,
     includeExpected: boolean,
@@ -372,6 +390,8 @@ export class Synthesizer {
     const { contexts, sourceFiles, contextChunkSourceFiles } = options;
     const maxGoldens = options.maxGoldensPerContext ?? DEFAULT_MAX_GOLDENS;
     assertCount("maxGoldensPerContext", maxGoldens);
+    if (!contexts.every((chunks) => chunks.some((chunk) => chunk.trim())))
+      throw new Error("Every one of the `contexts` needs some text.");
     this.capture("default", contexts.length * maxGoldens);
 
     return this.fromEachContext(
@@ -397,22 +417,38 @@ export class Synthesizer {
   }
 
   private async fromGoldens<G>(
-    run: Run,
+    run: Run<G>,
     kind: GoldenKind<G>,
-    goldens: { context?: string[]; sourceFile?: string }[],
-    maxGoldensPerGolden = DEFAULT_MAX_GOLDENS,
+    goldens: {
+      context?: string[];
+      sourceFile?: string;
+      additionalMetadata?: Record<string, any>;
+    }[],
+    maxGoldensPerGolden: number,
     includeExpected: boolean,
   ): Promise<G[]> {
-    assertCount("maxGoldensPerGolden", maxGoldensPerGolden);
-    const grounded = goldens.filter(({ context }) => context != null);
+    // One that's been through a CSV file has an empty list instead of none.
+    const grounded = goldens.filter(({ context }) =>
+      context?.some((chunk) => chunk.trim()),
+    );
     if (grounded.length === 0)
       return this.fromScratch(run, kind, goldens.length * maxGoldensPerGolden);
+    if (grounded.length < goldens.length)
+      run.progress.log(
+        "WARNING",
+        "Goldens skipped",
+        `${goldens.length - grounded.length} of the ${goldens.length} goldens have no \`context\`, so nothing is generated from them.`,
+      );
     return this.fromContexts(
       run,
       kind,
       {
         contexts: grounded.map(({ context }) => context!),
-        sourceFiles: grounded.map(({ sourceFile }) => sourceFile),
+        sourceFiles: grounded.map(
+          ({ sourceFile, additionalMetadata }) =>
+            // Where a multi-turn golden has it.
+            sourceFile ?? additionalMetadata?.source_files,
+        ),
         maxGoldensPerContext: maxGoldensPerGolden,
       },
       includeExpected,
@@ -420,7 +456,7 @@ export class Synthesizer {
   }
 
   private async fromScratch<G>(
-    run: Run,
+    run: Run<G>,
     kind: GoldenKind<G>,
     numGoldens: number,
   ): Promise<G[]> {
@@ -430,6 +466,7 @@ export class Synthesizer {
         `${missing} must be set when generating goldens from scratch.`,
       );
     assertCount("numGoldens", numGoldens);
+    this.usableEvolutions(false);
     this.capture("Scratch", numGoldens, Evolution.MULTICONTEXT);
 
     const step = run.progress.start(
@@ -441,7 +478,7 @@ export class Synthesizer {
       drafts.slice(0, numGoldens).map(async (draft) => {
         const evolved = await this.evolve(run, kind, draft.text);
         step.advance();
-        return kind.toGolden({ ...draft, ...evolved });
+        return run.keep(kind.toGolden({ ...draft, ...evolved }));
       }),
     );
   }
@@ -451,7 +488,7 @@ export class Synthesizer {
   // ==========================================
 
   private async fromEachContext<G>(
-    run: Run,
+    run: Run<G>,
     kind: GoldenKind<G>,
     contexts: GenerationContext[],
     options: {
@@ -473,7 +510,11 @@ export class Synthesizer {
             context: labeled,
             maxGoldens,
             availableSourceFiles,
-            targetFilesPerContext,
+            // It can't draw on more than there are.
+            targetFilesPerContext:
+              targetFilesPerContext &&
+              availableSourceFiles &&
+              Math.min(targetFilesPerContext, availableSourceFiles.length),
           })
         ).slice(0, maxGoldens);
         // The model may have had less to ask.
@@ -498,14 +539,16 @@ export class Synthesizer {
                 )
               : undefined;
             step.advance();
-            return kind.toGolden({
-              text,
-              usedSourceFiles: draft.usedSourceFiles,
-              evolutions: evolved.evolutions,
-              quality: filtered.quality,
-              context,
-              expected,
-            });
+            return run.keep(
+              kind.toGolden({
+                text,
+                usedSourceFiles: draft.usedSourceFiles,
+                evolutions: evolved.evolutions,
+                quality: filtered.quality,
+                context,
+                expected,
+              }),
+            );
           }),
         );
       }),
@@ -515,7 +558,7 @@ export class Synthesizer {
 
   /** Rewrite a draft until the critic finds it good enough. */
   private async filter<G>(
-    run: Run,
+    run: Run<G>,
     kind: GoldenKind<G>,
     context: string[],
     draft: Draft,
@@ -532,28 +575,34 @@ export class Synthesizer {
       );
       quality = score;
       if (score >= syntheticInputQualityThreshold) break;
-      text = await kind.rewrite(run.ask, context, text, feedback);
+      text = await kind.rewrite(run.ask, context, text, feedback ?? "");
     }
     return { text, quality };
   }
 
+  /** Throws when there are none, but some are needed. */
+  private usableEvolutions(hasContext: boolean): [Evolution, number][] {
+    const usable = this.evolutions.filter(
+      ([evolution, weight]) =>
+        weight > 0 && (hasContext || evolution !== Evolution.MULTICONTEXT),
+    );
+    if (usable.length === 0 && this.numEvolutions > 0)
+      throw new Error(
+        "`evolutions` in `evolutionConfig` has none that can be used here. Add one, or set `numEvolutions` to 0.",
+      );
+    return usable;
+  }
+
   /** Make a draft more complex, in random ways. */
   private async evolve<G>(
-    run: Run,
+    run: Run<G>,
     kind: GoldenKind<G>,
     text: string,
     context?: string[],
   ): Promise<{ text: string; evolutions: string[] }> {
     const evolutions: string[] = [];
-    const choices = this.evolutions.filter(
-      ([evolution, weight]) =>
-        weight > 0 && (context || evolution !== Evolution.MULTICONTEXT),
-    );
+    const choices = this.usableEvolutions(context !== undefined);
     for (let i = 0; i < this.numEvolutions; i++) {
-      if (choices.length === 0)
-        throw new Error(
-          "`evolutions` in `evolutionConfig` has none that can be used here. Add one, or set `numEvolutions` to 0.",
-        );
       const evolution = weightedChoice(choices);
       const prompt =
         context || evolution === Evolution.MULTICONTEXT
@@ -570,26 +619,33 @@ export class Synthesizer {
   // ==========================================
 
   private async keepSingleTurn(
-    generate: (run: Run) => Promise<Golden[]>,
+    generate: (run: Run<Golden>) => Promise<Golden[]>,
   ): Promise<Golden[]> {
     this.lastWasMultiTurn = false;
-    this.syntheticGoldens = [];
-    const goldens = await this.run(generate);
+    const finished: Golden[] = [];
+    this.syntheticGoldens = finished;
+    const goldens = await this.run(generate, finished);
     this.syntheticGoldens = goldens;
     return goldens;
   }
 
   private async keepMultiTurn(
-    generate: (run: Run) => Promise<ConversationalGolden[]>,
+    generate: (
+      run: Run<ConversationalGolden>,
+    ) => Promise<ConversationalGolden[]>,
   ): Promise<ConversationalGolden[]> {
     this.lastWasMultiTurn = true;
-    this.syntheticConversationalGoldens = [];
-    const goldens = await this.run(generate);
+    const finished: ConversationalGolden[] = [];
+    this.syntheticConversationalGoldens = finished;
+    const goldens = await this.run(generate, finished);
     this.syntheticConversationalGoldens = goldens;
     return goldens;
   }
 
-  private async run<T>(generate: (run: Run) => Promise<T>): Promise<T> {
+  private async run<G>(
+    generate: (run: Run<G>) => Promise<G[]>,
+    finished: G[],
+  ): Promise<G[]> {
     const calls = new ModelCalls(
       this.options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT,
     );
@@ -598,6 +654,10 @@ export class Synthesizer {
       const goldens = await generate({
         calls,
         progress,
+        keep: (golden) => {
+          finished.push(golden);
+          return golden;
+        },
         ask: (prompt, schema) => calls.ask(this.model, prompt, schema),
       });
       if (this.options.costTracking)

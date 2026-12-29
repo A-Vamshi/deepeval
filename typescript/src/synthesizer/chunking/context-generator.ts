@@ -5,6 +5,7 @@ import { getLogger } from "@/logger";
 import type { DeepEvalBaseEmbeddingModel, DeepEvalBaseLLM } from "@/models";
 import { cosineSimilarity } from "@/models/embeddings";
 import type { SourcedContext } from "@/synthesizer/chunking/contexts";
+import { embedChunks } from "@/synthesizer/chunking/embed";
 import {
   loadTokenizer,
   readDocument,
@@ -14,21 +15,18 @@ import type { ModelCalls } from "@/synthesizer/model-calls";
 import type { SynthesizerProgress } from "@/synthesizer/progress";
 import { sample } from "@/synthesizer/random";
 import { evaluateContext } from "@/synthesizer/templates/quality";
+import { scoreSchema } from "@/synthesizer/model-calls";
 import type { ContextConstructionConfig } from "@/synthesizer/types";
-import { withoutAutomaticTracing } from "@/tracing/otel/setup";
 
 const logger = getLogger("deepeval.synthesizer");
 
 const DEFAULT_MAX_CONCURRENT_DOCUMENTS = 2;
-/** OpenAI takes at most 300,000 tokens and 2,048 texts in a request. */
-const MAX_TOKENS_PER_REQUEST = 200_000;
-const MAX_TEXTS_PER_REQUEST = 2_048;
 
 const chunkQualitySchema = z.object({
-  clarity: z.number(),
-  depth: z.number(),
-  structure: z.number(),
-  relevance: z.number(),
+  clarity: scoreSchema,
+  depth: scoreSchema,
+  structure: scoreSchema,
+  relevance: scoreSchema,
 });
 
 type Limits = Required<
@@ -109,6 +107,7 @@ export async function generateContexts(
   );
   let totalChunks = 0;
   const errors: unknown[] = [];
+  const skipped: string[] = [];
   const contexts = await mapWithConcurrency(
     documents,
     maxDocuments,
@@ -120,13 +119,18 @@ export async function generateContexts(
           options.chunkSize,
           options.chunkOverlap,
         );
-        checkEnoughChunks(file, chunks.length, options);
+        checkEnoughChunks(
+          file,
+          chunks.filter((chunk) => chunk.trim()).length,
+          options,
+        );
         const found = await contextsOf(file, chunks, options);
         totalChunks += chunks.length;
         return found;
       } catch (error) {
         logger.error(`Document pipeline failed for ${file}`, error);
         errors.push(error);
+        skipped.push(file);
         return [];
       } finally {
         constructing.advance();
@@ -142,6 +146,12 @@ export async function generateContexts(
     "Context Construction",
     `Utilizing ${usedChunks.size} out of ${totalChunks} chunks.`,
   );
+  if (skipped.length > 0)
+    progress.log(
+      "WARNING",
+      "Documents skipped",
+      `Nothing is generated from ${skipped.join(", ")}. The errors are above.`,
+    );
   const { contextQualityThreshold: threshold } = options;
   const poor = all.filter(({ quality = 1 }) => quality < threshold).length;
   if (poor > 0)
@@ -160,8 +170,8 @@ async function contextsOf(
 ): Promise<SourcedContext[]> {
   const size = Math.min(options.maxContextLength, chunks.length);
   const [vectors, best] = await Promise.all([
-    size > 1 ? embedAll(chunks, options) : [],
-    bestChunks(chunks, options),
+    size > 1 ? embedChunks(chunks, options.embedder, options.chunkSize) : [],
+    bestChunks(file, chunks, options),
   ]);
   return best.map(({ index, quality }) => {
     const context = [chunks[index]];
@@ -196,29 +206,12 @@ async function contextsOf(
  */
 const likeness = (a: number[], b: number[]) => 2 * cosineSimilarity(a, b) - 1;
 
-async function embedAll(
-  chunks: string[],
-  { embedder, chunkSize }: ContextGeneratorOptions,
-): Promise<number[][]> {
-  const batchSize = Math.min(
-    MAX_TEXTS_PER_REQUEST,
-    Math.max(1, Math.floor(MAX_TOKENS_PER_REQUEST / chunkSize)),
-  );
-  const vectors: number[][] = [];
-  for (let start = 0; start < chunks.length; start += batchSize) {
-    const batch = chunks.slice(start, start + batchSize);
-    vectors.push(
-      ...(await withoutAutomaticTracing(() => embedder.embedTexts(batch))),
-    );
-  }
-  return vectors;
-}
-
 /**
  * Score `maxRetries` random chunks for each context, and keep the best. With
  * fewer chunks than that, only as many as there are contexts.
  */
 async function bestChunks(
+  file: string,
   chunks: string[],
   options: ContextGeneratorOptions,
 ): Promise<{ index: number; quality: number }[]> {
@@ -228,7 +221,7 @@ async function bestChunks(
   const count = Math.min(options.maxContextsPerDocument, indexes.length);
   const candidates =
     indexes.length >= count * maxRetries ? count * maxRetries : count;
-  const scored = await Promise.all(
+  const results = await Promise.allSettled(
     sample(indexes, candidates).map(async (index) => {
       const { clarity, depth, structure, relevance } = await calls.ask(
         criticModel,
@@ -238,6 +231,19 @@ async function bestChunks(
       return { index, quality: (clarity + depth + structure + relevance) / 4 };
     }),
   );
+  const scored = results.flatMap((one) =>
+    one.status === "fulfilled" ? [one.value] : [],
+  );
+  const failures = results.flatMap((one) =>
+    one.status === "rejected" ? [one.reason] : [],
+  );
+  // The document's other chunks can do without the ones that failed.
+  if (failures.length > 0) {
+    if (scored.length === 0) throw failures[0];
+    logger.warning(
+      `${failures.length} of the ${results.length} chunks scored in ${file} are left out, as scoring them failed: ${failures[0]}`,
+    );
+  }
   return scored.sort((a, b) => b.quality - a.quality).slice(0, count);
 }
 

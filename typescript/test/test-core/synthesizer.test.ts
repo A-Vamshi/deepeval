@@ -200,6 +200,63 @@ describe("generating from contexts", () => {
     expect(synthesizer.syntheticGoldens).toEqual([]);
   });
 
+  it("keeps the goldens it had finished when a later call fails", async () => {
+    const { synthesizer } = setUp({ failAt: 30 }, { maxConcurrent: 1 });
+    await expect(
+      synthesizer.generateGoldensFromContexts({
+        contexts: Array.from({ length: 5 }, () => ["one"]),
+      }),
+    ).rejects.toThrow("503");
+    const { length } = synthesizer.syntheticGoldens;
+    expect(length).toBeGreaterThan(0);
+    const file = await synthesizer.saveAs({ fileType: "json", directory });
+    expect(JSON.parse(fs.readFileSync(file, "utf-8"))).toHaveLength(length);
+  });
+
+  it("checks its settings before it calls the model", async () => {
+    const { model, synthesizer } = setUp();
+    await expect(
+      synthesizer.generateGoldensFromContexts({ contexts: [["one"], []] }),
+    ).rejects.toThrow("needs some text");
+    await expect(
+      synthesizer.generateGoldensFromGoldens({
+        goldens: [new Golden({ input: "a" })],
+        maxGoldensPerGolden: 0,
+      }),
+    ).rejects.toThrow("maxGoldensPerGolden");
+    expect(() => setUp({}, { evolutionConfig: { evolutions: {} } })).toThrow(
+      "none that can be used here",
+    );
+    expect(model.prompts).toHaveLength(0);
+  });
+
+  it("takes a score in quotes, and no feedback", async () => {
+    const { model, synthesizer } = setUp();
+    const generate = model.generate.bind(model);
+    jest.spyOn(model, "generate").mockImplementation(async (prompt, schema) => {
+      const answer = await generate(prompt, schema);
+      const output = answer.output as Record<string, unknown>;
+      return "score" in Object(output)
+        ? { ...answer, output: { score: "0.9", feedback: null } as never }
+        : answer;
+    });
+    const [golden] = await synthesizer.generateGoldensFromContexts({
+      contexts: [["one"]],
+    });
+    expect(golden.additionalMetadata?.synthetic_input_quality).toBe(0.9);
+  });
+
+  it("gives each golden a context of its own", async () => {
+    const { synthesizer } = setUp();
+    const contexts = [["one"]];
+    const [first, second] = await synthesizer.generateGoldensFromContexts({
+      contexts,
+    });
+    first.context!.push("two");
+    expect(second.context).toEqual(["one"]);
+    expect(contexts).toEqual([["one"]]);
+  });
+
   it("doesn't guess a cost it isn't told", async () => {
     const { synthesizer } = setUp({ cost: null });
     await synthesizer.generateGoldensFromContexts({ contexts: [["one"]] });
@@ -266,6 +323,12 @@ describe("generating from scratch and from goldens", () => {
     });
     expect(goldens).toHaveLength(1);
     expect(goldens[0]).toMatchObject({ context: ["one"], sourceFile: "a.md" });
+
+    // None at all, once it's been through a CSV file.
+    const [fromNothing] = await synthesizer.generateGoldensFromGoldens({
+      goldens: [new Golden({ input: "b", context: [] })],
+    });
+    expect(fromNothing.context).toBeUndefined();
   });
 });
 
@@ -330,6 +393,7 @@ describe("generating from documents", () => {
     for (const { additionalMetadata } of goldens)
       expect(additionalMetadata?.context_source_files).toHaveLength(2);
     expect(model.prompts.join()).toContain("[SOURCE: ");
+    expect(goldens[0].sourceFiles).toHaveLength(2);
     // It's only for the model.
     expect(goldens[0].context?.join()).not.toContain("[SOURCE: ");
   });
@@ -344,6 +408,34 @@ describe("generating from documents", () => {
     await expect(readDocument(write("a.csv", ""))).rejects.toThrow(
       "Unsupported file format: .csv",
     );
+  });
+
+  it("reads a byte order mark, and Python's names for encodings", async () => {
+    const utf16 = write("utf16.txt", Buffer.from("\uFEFFcafé", "utf16le"));
+    expect(await readDocument(utf16)).toEqual(["café"]);
+    const korean = write("k.txt", Buffer.from([0xb0, 0xa1]));
+    expect(await readDocument(korean, "cp949")).toEqual(["가"]);
+  });
+
+  it.each([0, 3])(
+    "never cuts a character in two, with an overlap of %i",
+    async (overlap) => {
+      const tokenizer = await loadTokenizer();
+      const text = "退款政策适用于所有客户🙂。".repeat(20);
+      const chunks = splitIntoChunks([text], tokenizer, 10, overlap);
+      expect(chunks.join("")).not.toContain("\uFFFD");
+      for (const chunk of chunks) expect(text).toContain(chunk);
+      if (overlap === 0) expect(chunks.join("")).toBe(text);
+    },
+  );
+
+  it("goes on when only some of the chunks can't be scored", async () => {
+    const { synthesizer } = setUp({ failAt: 2 });
+    const goldens = await synthesizer.generateGoldensFromDocs({
+      documentPaths: [write("a.md", paragraphs("Refund"))],
+      contextConstructionConfig,
+    });
+    expect(goldens).toHaveLength(6);
   });
 
   it("splits by tokens, with an overlap", async () => {
@@ -400,6 +492,23 @@ describe("merging contexts across documents", () => {
     ]);
   });
 
+  it("embeds the chunks in requests that aren't too large", async () => {
+    const sizes: number[] = [];
+    const model = new FakeEmbeddings();
+    const embedTexts = model.embedTexts.bind(model);
+    jest.spyOn(model, "embedTexts").mockImplementation((texts) => {
+      sizes.push(texts.length);
+      return embedTexts(texts);
+    });
+    await mergeAcrossFiles(
+      Array.from({ length: 50 }, (_, i) => context(`f${i}`, `chunk ${i}`)),
+      model,
+      { maxFilesPerContext: 3 },
+      10_000,
+    );
+    expect(sizes).toEqual([20, 20, 10]);
+  });
+
   it("embeds nothing when there's only one document", async () => {
     const model = embedder();
     const contexts = [context("a", "a1"), context("a", "a2")];
@@ -453,6 +562,23 @@ describe("saving goldens", () => {
     },
   );
 
+  it("keeps every document of a golden that's from several", async () => {
+    const { synthesizer } = setUp();
+    await synthesizer.generateGoldensFromContexts({
+      contexts: [["one"], ["two", "three"]],
+      sourceFiles: ["a.md", ["b.md", "c.md"]],
+      maxGoldensPerContext: 1,
+    });
+    const filePath = await synthesizer.saveAs({ fileType: "csv", directory });
+    const dataset = new EvaluationDataset();
+    await dataset.addGoldensFromCSV({ filePath });
+    expect(dataset.goldens[0]).toMatchObject({ sourceFile: "a.md" });
+    expect(dataset.goldens[1]).toMatchObject({
+      sourceFile: "b.md",
+      sourceFiles: ["b.md", "c.md"],
+    });
+  });
+
   it("says what's wrong before writing anything", async () => {
     const { synthesizer } = setUp();
     const save = (options: object) =>
@@ -505,6 +631,20 @@ describe("deepeval generate", () => {
     await expect(
       generate("--method", method, "--variation", "single-turn"),
     ).rejects.toThrow(message);
+  });
+
+  it("checks where to save before it generates anything", async () => {
+    const run = (...args: string[]) =>
+      generate(
+        ...["--method", "contexts", "--variation", "single-turn"],
+        ...["--contexts-file", write("contexts.json", '[["one"]]')],
+        ...args,
+      );
+    await expect(run("--file-name", "a.json")).rejects.toThrow("periods");
+    await expect(run("--file-name", "a/b")).rejects.toThrow("folders");
+    await expect(run("--output-dir", write("file", ""))).rejects.toThrow(
+      "Can't save the goldens",
+    );
   });
 
   it("saves the goldens it generates", async () => {

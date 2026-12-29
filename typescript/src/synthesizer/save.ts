@@ -22,7 +22,8 @@ function toRecord(golden: Golden | ConversationalGolden) {
       scenario: golden.scenario,
       expected_outcome: golden.expectedOutcome ?? null,
       context: golden.context ?? null,
-      source_files: golden.additionalMetadata?.source_files ?? null,
+      source_files:
+        golden.sourceFiles ?? golden.additionalMetadata?.source_files ?? null,
     };
   return {
     input: golden.input,
@@ -30,16 +31,17 @@ function toRecord(golden: Golden | ConversationalGolden) {
     expected_output: golden.expectedOutput ?? null,
     context: golden.context ?? null,
     source_file: golden.sourceFile ?? null,
+    // Only where there are several, as Python has no column for them.
+    ...(golden.sourceFiles && { source_files: golden.sourceFiles }),
   };
 }
 
-/** Returns the path written. */
-export async function saveGoldens(
-  goldens: (Golden | ConversationalGolden)[],
-  { fileType, directory, fileName, quiet = false }: SaveGoldensOptions,
-): Promise<string> {
-  const type = FILE_TYPES.find((one) => one === fileType?.toLowerCase());
-  if (!type)
+/** What can be wrong with where to save, to know before paying for goldens. */
+export function checkSaveOptions({
+  fileType,
+  fileName,
+}: Pick<SaveGoldensOptions, "fileType" | "fileName">): void {
+  if (!FILE_TYPES.some((one) => one === fileType?.toLowerCase()))
     throw new Error(
       `Invalid file type. Available file types to save as: ${FILE_TYPES.join(", ")}`,
     );
@@ -47,6 +49,19 @@ export async function saveGoldens(
     throw new Error(
       "`fileName` should not contain periods or file extensions. The file extension will be added based on `fileType`.",
     );
+  if (fileName && /[\\/]/.test(fileName))
+    throw new Error(
+      "`fileName` should not contain folders. Use `directory` for those.",
+    );
+}
+
+/** Returns the path written. */
+export async function saveGoldens(
+  goldens: (Golden | ConversationalGolden)[],
+  { fileType, directory, fileName, quiet = false }: SaveGoldensOptions,
+): Promise<string> {
+  checkSaveOptions({ fileType, fileName });
+  const type = fileType.toLowerCase() as SaveGoldensOptions["fileType"];
   if (goldens.length === 0)
     throw new Error(
       "No synthetic goldens found. Please generate goldens before saving goldens.",
@@ -62,7 +77,12 @@ export async function saveGoldens(
         records.map((record) => ({
           ...record,
           context: joinContext(record.context ?? undefined),
+          ...(Array.isArray(record.source_files) && {
+            source_files: joinContext(record.source_files),
+          }),
         })),
+        // Otherwise only the first one's are written.
+        { columns: [...new Set(records.flatMap(Object.keys))] },
       ),
   }[type]();
 

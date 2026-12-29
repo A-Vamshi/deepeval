@@ -92,11 +92,16 @@ function metadataOf(
   return {
     evolutions,
     [qualityKey]: quality,
-    context_source_files: context.sourceFiles,
+    context_source_files: [...context.sourceFiles],
     used_source_files: usedSourceFiles,
     ...(context.quality !== undefined && { context_quality: context.quality }),
   };
 }
+
+const severalFiles = (context?: SourcedContext): string[] | undefined =>
+  context && context.sourceFiles.length > 1
+    ? [...context.sourceFiles]
+    : undefined;
 
 export function singleTurnKind(style: StylingConfig): GoldenKind<Golden> {
   const { scenario, task, inputFormat, expectedOutputFormat } = style;
@@ -173,9 +178,11 @@ export function singleTurnKind(style: StylingConfig): GoldenKind<Golden> {
     toGolden: (draft) =>
       new Golden({
         input: draft.text,
-        context: draft.context?.chunks,
+        // A copy, as several goldens are made from one context.
+        context: draft.context && [...draft.context.chunks],
         expectedOutput: draft.expected,
         sourceFile: draft.context?.sourceFiles[0],
+        sourceFiles: severalFiles(draft.context),
         additionalMetadata: metadataOf(draft, "synthetic_input_quality"),
       }),
   };
@@ -270,8 +277,9 @@ export function multiTurnKind(
     toGolden: (draft) =>
       new ConversationalGolden({
         scenario: draft.text,
-        context: draft.context?.chunks,
+        context: draft.context && [...draft.context.chunks],
         expectedOutcome: draft.expected,
+        sourceFiles: severalFiles(draft.context),
         additionalMetadata: {
           ...metadataOf(draft, "synthetic_scenario_quality"),
           ...(draft.context && {

@@ -1,6 +1,9 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { getLogger } from "@/logger";
 import { importOptional } from "@/models/utils";
+
+const logger = getLogger("deepeval.synthesizer");
 
 const FEATURE = "the synthesizer on documents";
 const TEXT_EXTENSIONS = [".txt", ".md", ".markdown", ".mdx"];
@@ -13,7 +16,7 @@ export async function readDocument(
   const extension = path.extname(file).toLowerCase();
   if (TEXT_EXTENSIONS.includes(extension))
     return [
-      decode(await fs.promises.readFile(file), encoding).replace(
+      decode(await fs.promises.readFile(file), file, encoding).replace(
         /\r\n?/g,
         "\n",
       ),
@@ -39,6 +42,12 @@ export async function readDocument(
 const PYTHON_ENCODINGS: Record<string, string> = {
   "latin-1": "latin1",
   "utf-8-sig": "utf-8",
+  "utf-16-le": "utf-16le",
+  "utf-16-be": "utf-16be",
+  cp932: "shift_jis",
+  cp936: "gbk",
+  cp949: "euc-kr",
+  "mac-roman": "macintosh",
 };
 
 /** The text, or `undefined` when it isn't in that encoding. */
@@ -58,17 +67,20 @@ function decodeAs(encoding: string, contents: Buffer): string | undefined {
  * Works out the encoding when it's not given, or wrong. UTF-16 is only told by
  * its byte order mark, as it can't be ruled out.
  */
-function decode(contents: Buffer, encoding?: string): string {
-  const asGiven = encoding ? decodeAs(encoding, contents) : undefined;
-  if (asGiven !== undefined) return asGiven;
+function decode(contents: Buffer, file: string, encoding?: string): string {
   if (contents[0] === 0xff && contents[1] === 0xfe)
     return new TextDecoder("utf-16le").decode(contents);
   if (contents[0] === 0xfe && contents[1] === 0xff)
     return new TextDecoder("utf-16be").decode(contents);
-  return (
-    decodeAs("utf-8", contents) ??
-    new TextDecoder("windows-1252").decode(contents)
+  const text =
+    (encoding ? decodeAs(encoding, contents) : undefined) ??
+    decodeAs("utf-8", contents);
+  if (text !== undefined) return text;
+  // Any bytes at all are valid in it, so nothing says that it's right.
+  logger.warning(
+    `${file} isn't ${encoding ? `${encoding} or ` : ""}UTF-8, so it's read as windows-1252. If its text comes out wrong, set the \`encoding\` it's in.`,
   );
+  return new TextDecoder("windows-1252").decode(contents);
 }
 
 export interface Tokenizer {
@@ -90,7 +102,25 @@ export async function loadTokenizer(): Promise<Tokenizer> {
   };
 }
 
-/** Chunks of `size` tokens. Each section starts a new one. */
+/** A character is at most four bytes, and so at most four tokens. */
+const MAX_TOKENS_INSIDE_CHARACTER = 3;
+
+/** The nearest place to cut before `end` that isn't inside a character. */
+function wholeCharacters(
+  tokens: number[],
+  tokenizer: Tokenizer,
+  start: number,
+  end: number,
+): number {
+  if (end >= tokens.length) return tokens.length;
+  const earliest = Math.max(start + 1, end - MAX_TOKENS_INSIDE_CHARACTER);
+  for (let cut = end; cut >= earliest; cut--)
+    if (!tokenizer.decode(tokens.slice(start, cut)).endsWith("\uFFFD"))
+      return cut;
+  return end;
+}
+
+/** Chunks of up to `size` tokens. Each section starts a new one. */
 export function splitIntoChunks(
   sections: string[],
   tokenizer: Tokenizer,
@@ -100,10 +130,15 @@ export function splitIntoChunks(
   const chunks: string[] = [];
   for (const section of sections) {
     const tokens = tokenizer.encode(section);
-    for (let start = 0; start < tokens.length; start += size - overlap) {
-      const chunk = tokenizer.decode(tokens.slice(start, start + size));
+    let start = 0;
+    while (start < tokens.length) {
+      const end = wholeCharacters(tokens, tokenizer, start, start + size);
+      const chunk = tokenizer.decode(tokens.slice(start, end));
       if (chunk) chunks.push(chunk);
-      if (start + size >= tokens.length) break;
+      if (end >= tokens.length) break;
+      const next = Math.max(start + 1, end - overlap);
+      start =
+        overlap > 0 ? wholeCharacters(tokens, tokenizer, start, next) : next;
     }
   }
   return chunks;

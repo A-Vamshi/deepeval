@@ -1,8 +1,15 @@
-import type { ZodType } from "zod";
+import { z, type ZodType } from "zod";
 import { DeepEvalError } from "@/errors";
 import type { DeepEvalBaseLLM } from "@/models";
 import { parseModelOutput } from "@/models/utils";
 import { withoutAutomaticTracing } from "@/tracing/otel/setup";
+
+/** A score. Models can put it in quotes. */
+export const scoreSchema = z.preprocess(
+  (score) =>
+    typeof score === "string" && score.trim() !== "" ? Number(score) : score,
+  z.number(),
+);
 
 /** Every call to a model in one generation: how many at once, and their cost. */
 export class ModelCalls {

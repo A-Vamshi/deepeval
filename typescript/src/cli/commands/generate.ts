@@ -8,6 +8,7 @@ import {
   type Golden,
 } from "@/dataset";
 import { Synthesizer } from "@/synthesizer";
+import { checkSaveOptions } from "@/synthesizer/save";
 
 const METHODS = ["docs", "contexts", "scratch", "goldens"] as const;
 const VARIATIONS = ["single-turn", "multi-turn"] as const;
@@ -46,6 +47,13 @@ interface GenerateOptions {
   participantRoles?: string;
   scenarioFormat?: string;
   expectedOutcomeFormat?: string;
+}
+
+interface GenerateInputs {
+  documentPaths: string[];
+  contexts: string[][];
+  goldens: (Golden | ConversationalGolden)[];
+  numGoldens: number;
 }
 
 const oneOf =
@@ -208,7 +216,7 @@ export function registerGenerateCommand(program: Command): void {
 }
 
 async function generate(options: GenerateOptions): Promise<void> {
-  const { method, includeExpected } = options;
+  const { method } = options;
   const multiTurn = options.variation === "multi-turn";
   // Everything that can be wrong with the options, before a model is needed.
   const documentPaths =
@@ -227,6 +235,7 @@ async function generate(options: GenerateOptions): Promise<void> {
   const numGoldens =
     method === "scratch" ? required(options, "numGoldens", "--num-goldens") : 0;
   if (method === "scratch") checkScratchStyling(options, multiTurn);
+  checkCanSave(options);
 
   const synthesizer = new Synthesizer({
     model: options.model,
@@ -247,6 +256,41 @@ async function generate(options: GenerateOptions): Promise<void> {
     }),
   });
 
+  const save = () =>
+    synthesizer.saveAs({
+      fileType: options.fileType,
+      directory: options.outputDir,
+      fileName: options.fileName,
+    });
+  try {
+    await generateWith(synthesizer, options, {
+      documentPaths,
+      contexts,
+      goldens,
+      numGoldens,
+    });
+  } catch (error) {
+    const { length } = multiTurn
+      ? synthesizer.syntheticConversationalGoldens
+      : synthesizer.syntheticGoldens;
+    if (length > 0) {
+      console.error(
+        `Generating failed. Saving the ${length} goldens that were finished.`,
+      );
+      await save();
+    }
+    throw error;
+  }
+  await save();
+}
+
+async function generateWith(
+  synthesizer: Synthesizer,
+  options: GenerateOptions,
+  { documentPaths, contexts, goldens, numGoldens }: GenerateInputs,
+): Promise<void> {
+  const { method, includeExpected } = options;
+  const multiTurn = options.variation === "multi-turn";
   const { maxGoldensPerContext, maxGoldensPerGolden } = options;
   const expected = {
     includeExpectedOutput: includeExpected,
@@ -292,12 +336,20 @@ async function generate(options: GenerateOptions): Promise<void> {
       maxGoldensPerGolden,
     });
   }
+}
 
-  await synthesizer.saveAs({
-    fileType: options.fileType,
-    directory: options.outputDir,
-    fileName: options.fileName,
-  });
+function checkCanSave({
+  fileType,
+  fileName,
+  outputDir,
+}: GenerateOptions): void {
+  try {
+    checkSaveOptions({ fileType, fileName });
+    fs.mkdirSync(outputDir, { recursive: true });
+    fs.accessSync(outputDir, fs.constants.W_OK);
+  } catch (error) {
+    badParameter(`Can't save the goldens: ${(error as Error).message}`);
+  }
 }
 
 function required<K extends keyof GenerateOptions>(
@@ -356,6 +408,8 @@ function loadContexts(file: string): string[][] {
     badParameter(
       'Contexts file must be shaped like [["chunk 1", "chunk 2"], ...].',
     );
+  if (!contexts.every((chunks: string[]) => chunks.some((one) => one.trim())))
+    badParameter("Every context in the contexts file needs some text.");
   return contexts as string[][];
 }
 
@@ -377,6 +431,14 @@ async function loadGoldens(
   const goldens = [...dataset.goldens] as (Golden | ConversationalGolden)[];
   if (goldens.length === 0)
     badParameter("Goldens file does not contain any goldens.");
+  if (
+    !goldens.every((golden) =>
+      golden instanceof ConversationalGolden ? golden.scenario : golden.input,
+    )
+  )
+    badParameter(
+      "Every golden in the goldens file needs an `input`, or a `scenario` when it's multi-turn.",
+    );
   const areMultiTurn = goldens[0] instanceof ConversationalGolden;
   if (multiTurn && !areMultiTurn)
     badParameter("`--variation multi-turn` requires conversational goldens.");
