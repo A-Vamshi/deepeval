@@ -79,7 +79,10 @@ export interface SimulateOptions {
   stream?: boolean;
   /** Called after every turn, with the conversation so far. */
   onTurn?: (turns: Turn[], index: number) => unknown;
-  /** Called as each conversation finishes. */
+  /**
+   * Called as each conversation finishes. When one fails, so does `simulate()`,
+   * so this is how to keep the others.
+   */
   onSimulationComplete?: (
     testCase: ConversationalTestCase,
     index: number,
@@ -137,6 +140,8 @@ interface Run {
   platform?: PlatformUser;
   stream?: SimulationStream;
   onUserTurn: (index: number, simulated: number) => void;
+  /** Set once a conversation has failed, for the others to stop as well. */
+  failure?: { error: unknown };
 }
 
 interface Emission {
@@ -156,6 +161,8 @@ export class ConversationSimulator {
   private readonly language: string;
   private readonly maxConcurrent: number;
   private model?: DeepEvalBaseLLM;
+  /** How many `simulate()` calls are running. */
+  private running = 0;
 
   constructor(options: ConversationSimulatorOptions = {}) {
     const { modelCallback, simulationGraph } = options;
@@ -185,14 +192,16 @@ export class ConversationSimulator {
 
     this.assertReadsImages(goldens);
     captureConversationSimulatorRun(goldens.length);
-    this.simulationCost = 0;
+    // Ones that overlap add up, rather than losing what the first has cost.
+    if (this.running === 0) this.simulationCost = 0;
     const platform = this.usesPlatform()
       ? new PlatformUser(args.projectId)
       : undefined;
     if (!platform) this.simulatorModel();
 
     const bars =
-      args.showProgress !== false && goldens.length > 0
+      // Without a terminal, the library would still print the bars at the end.
+      args.showProgress !== false && goldens.length > 0 && process.stderr.isTTY
         ? new cliProgress.MultiBar(
             {
               clearOnComplete: true,
@@ -223,6 +232,8 @@ export class ConversationSimulator {
     run.stream = streaming?.stream;
 
     let conversations: ConversationalTestCase[];
+    this.running++;
+    streaming?.stream.simulationStarted();
     try {
       conversations = await mapWithConcurrency(
         goldens,
@@ -234,6 +245,9 @@ export class ConversationSimulator {
           if (bar) conversationBars.set(index, bar);
           try {
             return await this.simulateConversation(golden, index, run);
+          } catch (error) {
+            run.failure ??= { error };
+            throw error;
           } finally {
             if (bar) bars?.remove(bar);
             overall?.increment();
@@ -245,6 +259,8 @@ export class ConversationSimulator {
       if (streaming?.isNew) await streaming.stream.stop("failed");
       throw error;
     } finally {
+      this.running--;
+      streaming?.stream.simulationEnded();
       bars?.stop();
     }
     console.log(
@@ -343,6 +359,10 @@ export class ConversationSimulator {
     if (golden.persona) metadata.Persona = golden.persona.characteristics;
 
     await this.converse({ golden, index, run, threadId, turns, streamUuid });
+    if (turns.length === 0)
+      throw new Error(
+        `The simulation of golden ${index + 1} ended before anything was said, which leaves nothing to evaluate. Have your 'stoppingController' carry on while 'turns' is empty.`,
+      );
 
     const testCase = new ConversationalTestCase({
       turns,
@@ -386,6 +406,7 @@ export class ConversationSimulator {
     };
 
     while (simulated < run.maxUserSimulations) {
+      if (run.failure) throw run.failure.error;
       if (
         await this.shouldStop(run, {
           turns,
@@ -532,19 +553,24 @@ export class ConversationSimulator {
 
   /** Before a test run is opened, that it would fail in. */
   private assertReadsImages(goldens: ConversationalGolden[]): void {
-    if (this.usesPlatform()) return;
-    const hasImages = goldens.some((golden) =>
-      checkIfMultimodal(
-        [
-          golden.scenario,
-          golden.expectedOutcome,
-          golden.userDescription,
-          ...(golden.context ?? []),
-          ...turnTexts(golden.turns),
-        ].join(" "),
-      ),
+    const texts = goldens.map((golden) =>
+      [
+        golden.scenario,
+        golden.expectedOutcome,
+        golden.userDescription,
+        ...(golden.context ?? []),
+        ...turnTexts(golden.turns),
+      ].join(" "),
     );
-    if (!hasImages) return;
+    if (this.usesPlatform()) {
+      // It has the images it stored itself, and no way to be sent others.
+      if (texts.some((text) => /\[DEEPEVAL:(IMAGE|PDF):/.test(text)))
+        throw new Error(
+          "Confident AI can't see the images in your goldens when it plays the user. Set a 'simulatorModel' that can read images.",
+        );
+      return;
+    }
+    if (!texts.some(checkIfMultimodal)) return;
     const model = this.simulatorModel();
     if (model.supportsMultimodal()) return;
     const alternatives = model.multimodalAlternatives();

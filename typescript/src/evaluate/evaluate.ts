@@ -137,7 +137,9 @@ async function runEvaluation(
     return evaluateCases(testCases, metrics, options);
   const stream = SimulationStream.claim(testCases);
   try {
-    return await evaluateCases(testCases, metrics, options, stream);
+    const result = await evaluateCases(testCases, metrics, options, stream);
+    await stream?.stopUnlessFinished();
+    return result;
   } catch (error) {
     await stream?.stop("failed");
     throw error;

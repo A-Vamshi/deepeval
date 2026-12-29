@@ -38,6 +38,8 @@ const MAX_SEND_ATTEMPTS = 3;
 const SIGNALS = ["SIGINT", "SIGTERM"] as const;
 const MAX_REJECTIONS = 3;
 const MAX_REPAIR_ROUNDS = 2;
+/** How long after the last simulation its run waits to be evaluated. */
+const UNCLAIMED_TIMEOUT_MS = 10 * 60_000;
 
 type StreamEvent = Record<string, unknown>;
 
@@ -59,6 +61,8 @@ export class SimulationStream {
   private batchTimer?: NodeJS.Timeout;
   private readonly heartbeat: NodeJS.Timeout;
   private rejections = 0;
+  private simulations = 0;
+  private unclaimedTimer?: NodeJS.Timeout;
   private isClosed = false;
   /** Set once it has taken too long to send what's left. */
   private hasGivenUp = false;
@@ -91,8 +95,35 @@ export class SimulationStream {
         stream?.conversations.has(testCase._streamUuid),
     );
     if (!stream || !isItsOwn) return undefined;
-    stream.release();
+    // A signal still cancels it, until it's finished.
+    open = undefined;
+    clearTimeout(stream.unclaimedTimer);
     return stream;
+  }
+
+  simulationStarted(): void {
+    this.simulations++;
+    clearTimeout(this.unclaimedTimer);
+  }
+
+  /**
+   * A server never exits, so a run that nothing evaluates would stay open, and
+   * every later simulation would join it. One evaluated after this is uploaded
+   * as a run of its own.
+   */
+  simulationEnded(): void {
+    this.simulations--;
+    if (this.simulations > 0 || open !== this) return;
+    this.unclaimedTimer = setTimeout(
+      () => void this.stop("cancelled"),
+      UNCLAIMED_TIMEOUT_MS,
+    );
+    this.unclaimedTimer.unref();
+  }
+
+  /** For when an evaluation has nothing to finish it with. */
+  async stopUnlessFinished(): Promise<void> {
+    if (!this.isClosed) await this.stop("cancelled");
   }
 
   private constructor() {
@@ -127,7 +158,7 @@ export class SimulationStream {
   conversationStarted(golden: ConversationalGolden, index: number): string {
     const testCaseUuid = randomUUID();
     this.conversations.add(testCaseUuid);
-    this.add({
+    this.add(() => ({
       type: "CONVERSATIONAL_TEST_CASE_STARTED",
       testCaseUuid,
       conversationalTestCase: {
@@ -142,22 +173,28 @@ export class SimulationStream {
       },
       metrics: [],
       simulating: true,
-    });
+    }));
     return testCaseUuid;
   }
 
   /** `turns` is the whole conversation so far. */
   turnAdded(testCaseUuid: string, turns: Turn[]): void {
-    this.add({
+    this.add(() => ({
       type: "CONVERSATIONAL_TEST_CASE_TURNS",
       testCaseUuid,
       turns: turns.map(convertTurn),
-    });
+    }));
   }
 
-  private add(event: StreamEvent): void {
+  private add(eventOf: () => StreamEvent): void {
     if (this.isClosed || this.rejections >= MAX_REJECTIONS) return;
-    this.events.push(event);
+    try {
+      this.events.push(eventOf());
+    } catch (error) {
+      // Such as a tool call that isn't valid, which the agent can go on with.
+      logger.debug(`Couldn't stream an event: ${error}`);
+      return;
+    }
     if (this.events.length >= MAX_EVENTS_PER_REQUEST) {
       this.flush();
       return;
@@ -223,9 +260,13 @@ export class SimulationStream {
   ): Promise<StreamedRun | undefined> {
     const run = await this.close(FLUSH_TIMEOUT_MS);
     if (!run || this.rejections >= MAX_REJECTIONS) return undefined;
-    const byUuid = new Map(
-      cases.map((each) => [each.streamUuid ?? randomUUID(), each]),
-    );
+    const byUuid = new Map<string, PersistedCase>();
+    for (const each of cases) {
+      const { streamUuid } = each;
+      // One that's evaluated twice is two test cases.
+      const isNew = streamUuid !== undefined && !byUuid.has(streamUuid);
+      byUuid.set(isNew ? streamUuid : randomUUID(), each);
+    }
     const body = { ...summary, testCaseUuids: [...byUuid.keys()] };
     let unsent = [...byUuid.keys()];
     try {
@@ -309,6 +350,7 @@ export class SimulationStream {
 
   private release(): void {
     if (open === this) open = undefined;
+    clearTimeout(this.unclaimedTimer);
     process.off("beforeExit", this.cancelUnclaimed);
     for (const signal of SIGNALS) process.off(signal, this.cancelOnSignal);
   }

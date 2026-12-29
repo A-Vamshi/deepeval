@@ -27,19 +27,31 @@ export class PlatformUser {
     golden: ConversationalGolden,
     turns: Turn[],
   ): Promise<string> {
-    return (await this.simulate(golden, turns)).userResponse;
+    // With an outcome that has been met, Confident AI writes no new message, and
+    // answers with the user's last one again.
+    const { userResponse } = await this.simulate(golden, turns);
+    return userResponse;
   }
 
   async isComplete(
     golden: ConversationalGolden,
     turns: Turn[],
   ): Promise<boolean> {
-    return (await this.simulate(golden, turns)).completed;
+    const { completed, userResponse } = await this.simulate(
+      golden,
+      turns,
+      golden.expectedOutcome,
+    );
+    // It judges `completed` without the agent's last reply, so an outcome that
+    // reply met only shows in the user having nothing new to say.
+    const lastInput = turns.filter(({ role }) => role === "user").at(-1);
+    return completed || (!!lastInput && userResponse === lastInput.content);
   }
 
   private async simulate(
     golden: ConversationalGolden,
     turns: Turn[],
+    expectedOutcome?: string,
   ): Promise<SimulateHttpResponse> {
     const response = await this.api.sendRequest(
       HttpMethods.POST,
@@ -47,7 +59,7 @@ export class PlatformUser {
       {
         conversationalGolden: {
           scenario: golden.scenario,
-          expectedOutcome: golden.expectedOutcome,
+          expectedOutcome,
           userDescription: describeUser(golden),
           turns: turns.map((turn) => ({
             role: turn.role,

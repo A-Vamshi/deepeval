@@ -297,6 +297,70 @@ test("Confident AI is only asked once the agent has replied", async () => {
   }
 });
 
+test("Confident AI plays the user up to when the outcome is met", async () => {
+  process.env.CONFIDENT_API_KEY = "key";
+  let written = 0;
+  const outcomes: unknown[] = [];
+  jest
+    .spyOn(Api.prototype, "sendRequest")
+    .mockImplementation(async (_method, _endpoint, body) => {
+      const { turns, expectedOutcome } = body.conversationalGolden;
+      outcomes.push(expectedOutcome);
+      const isMet = expectedOutcome && turns.length >= 4;
+      // What it answers once it's met: the user's last message, as not completed.
+      const userResponse = isMet ? turns.at(-2).content : `user ${++written}`;
+      return { data: { userResponse, completed: false } };
+    });
+  const [{ turns }] = await new ConversationSimulator({
+    modelCallback: echo,
+  }).simulate({
+    stream: false,
+    showProgress: false,
+    conversationalGoldens: [golden({ expectedOutcome: "done" })],
+  });
+  expect(turns).toHaveLength(4);
+  expect(new Set(contents(turns)).size).toBe(4);
+  // Writing a message with it would run into the same answer.
+  expect(outcomes).toEqual([undefined, "done", undefined, "done"]);
+});
+
+test("Confident AI isn't sent images it can't see", async () => {
+  process.env.CONFIDENT_API_KEY = "key";
+  const send = jest.spyOn(Api.prototype, "sendRequest");
+  const image = new MLLMImage({ dataBase64: "aGk=", mimeType: "image/png" });
+  await expect(
+    simulate(
+      { simulatorModel: undefined },
+      { conversationalGoldens: [golden({ scenario: `Look at ${image}` })] },
+    ),
+  ).rejects.toThrow("'simulatorModel' that can read images");
+  expect(send).not.toHaveBeenCalled();
+});
+
+test("a conversation that fails stops the others", async () => {
+  let calls = 0;
+  const modelCallback = async () => {
+    if (++calls === 3) throw new Error("agent down");
+    return "ok";
+  };
+  await expect(
+    simulate(
+      { modelCallback },
+      {
+        conversationalGoldens: [golden(), golden(), golden()],
+        maxUserSimulations: 10,
+      },
+    ),
+  ).rejects.toThrow("agent down");
+  expect(calls).toBeLessThanOrEqual(5);
+});
+
+test("a conversation has to have something in it", async () => {
+  await expect(simulate({ stoppingController: () => end() })).rejects.toThrow(
+    "golden 1 ended before anything was said",
+  );
+});
+
 test("wrong options are rejected", async () => {
   const create = (options: unknown) => () =>
     new ConversationSimulator(options as never);
@@ -607,6 +671,63 @@ describe("streaming to Confident AI", () => {
     expect(process.listenerCount("SIGINT")).toBe(before + 1);
     await evaluateAll(conversations);
     expect(process.listenerCount("SIGINT")).toBe(before);
+  });
+
+  test("Ctrl+C during the evaluation can still cancel the run", async () => {
+    const before = process.listenerCount("SIGINT");
+    const { conversations } = await simulate({}, { stream: true });
+    let during = 0;
+    class Listens extends Polite {
+      async classify() {
+        during = process.listenerCount("SIGINT");
+        return "yes";
+      }
+    }
+    await evaluate(conversations, [], {
+      classifiers: [new Listens()],
+      displayConfig: { showIndicator: false, printResults: false },
+      cacheConfig: { useCache: false, writeCache: false },
+    });
+    expect(during).toBe(before + 1);
+    expect(process.listenerCount("SIGINT")).toBe(before);
+  });
+
+  test("a run nothing evaluates ends, and later simulations get another", async () => {
+    jest.useFakeTimers();
+    try {
+      await simulate({}, { stream: true });
+      await jest.advanceTimersByTimeAsync(9 * 60_000);
+      expect(bodiesTo("/cancel")).toHaveLength(0);
+      await jest.advanceTimersByTimeAsync(2 * 60_000);
+      expect(bodiesTo("/cancel")).toHaveLength(1);
+      const { conversations } = await simulate({}, { stream: true });
+      expect(bodiesTo("/v1/test-run/stream")).toHaveLength(2);
+      await evaluateAll(conversations);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test("a turn that can't be streamed doesn't stop the simulation", async () => {
+    const modelCallback = async () =>
+      new Turn({
+        role: "assistant",
+        content: "ok",
+        toolsCalled: [
+          new ToolCall({ name: "t", inputParameters: "{}" as never }),
+        ],
+      });
+    const { turns } = await simulate({ modelCallback }, { stream: true });
+    expect(turns).toHaveLength(4);
+    // Leaves no run open for the next test.
+    process.emit("beforeExit", 0);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  });
+
+  test("a conversation that's evaluated twice is two test cases", async () => {
+    const { conversations } = await simulate({}, { stream: true });
+    await evaluateAll([conversations[0], conversations[0]]);
+    expect(new Set(bodiesTo("/complete")[0].testCaseUuids).size).toBe(2);
   });
 
   test("a simulation that fails ends its run", async () => {
