@@ -176,11 +176,21 @@ async function evaluateCases(
     }
   }
 
-  // During batch runs we show the batch bars, not each metric's own spinner.
   const originalShowIndicator = metrics.map((m) => m.showIndicator);
+  const originalVerboseMode = metrics.map((m) => m.verboseMode);
   const classifiersShowingIndicator = classifiers.filter(
     (classifier) => classifier.showIndicator,
   );
+  const restoreMetrics = () => {
+    metrics.forEach((m, i) => {
+      m.showIndicator = originalShowIndicator[i];
+      m.verboseMode = originalVerboseMode[i];
+    });
+    classifiersShowingIndicator.forEach((classifier) => {
+      classifier.showIndicator = true;
+    });
+  };
+  // During batch runs we show the batch bars, not each metric's own spinner.
   classifiersShowingIndicator.forEach((classifier) => {
     classifier.showIndicator = false;
   });
@@ -203,7 +213,7 @@ async function evaluateCases(
     logger.warning(
       `Evaluating one test case at a time, because these keep state that can't be copied: ${uncopyable.map((m) => m.name).join(", ")}.`,
     );
-  const work = testCases.map((testCase, index) => {
+  const prepare = (testCase: AnyTestCase, index: number) => {
     const usesOriginals = maxConcurrent === 1 || index === testCases.length - 1;
     return {
       index,
@@ -218,7 +228,14 @@ async function evaluateCases(
         ? classifiers
         : classifiers.map((classifier) => classifier.copy()),
     };
-  });
+  };
+  let work: ReturnType<typeof prepare>[];
+  try {
+    work = testCases.map(prepare);
+  } catch (error) {
+    restoreMetrics();
+    throw error;
+  }
   const countOf = (w: (typeof work)[number]) =>
     w.metrics.length + w.classifiers.length;
   const total = work.reduce((sum, w) => sum + countOf(w), 0);
@@ -312,12 +329,7 @@ async function evaluateCases(
     );
   } finally {
     multibar?.stop();
-    metrics.forEach((m, i) => {
-      m.showIndicator = originalShowIndicator[i];
-    });
-    classifiersShowingIndicator.forEach((classifier) => {
-      classifier.showIndicator = true;
-    });
+    restoreMetrics();
   }
   const runDuration = (Date.now() - startTime) / 1000;
   const testResults = evaluatedCases.map((evaluated, index) =>
@@ -450,6 +462,10 @@ export async function measureTestCase(
   );
 }
 
+/** One that couldn't be judged isn't a pass, unless it never gives a verdict. */
+export const failedVerdict = (metric: BaseMetricCore): false | undefined =>
+  metric.threshold === null ? undefined : false;
+
 /** Fresh state per (metric, test case). */
 function resetResult(metric: AnyMetric): void {
   metric.score = undefined;
@@ -489,6 +505,7 @@ export async function runMetric(
       metric.skipped = true;
     } else if (errorCfg.ignoreErrors) {
       metric.error = (e as Error).message;
+      metric.success = failedVerdict(metric);
     } else {
       onDone();
       throw e;
@@ -503,6 +520,11 @@ function recordMetricData(
   testCase: AnyTestCase,
   cacheCfg: Required<CacheConfig>,
 ): MetricData {
+  if (metric.score != null && !Number.isFinite(metric.score)) {
+    metric.error ??= `The metric's score is ${metric.score}, which isn't a number between 0 and 1.`;
+    metric.score = undefined;
+    metric.success = failedVerdict(metric);
+  }
   const metricData = buildMetricData(metric);
   if (cacheCfg.writeCache) {
     cacheMetricData(testCase, metric, metricData);
@@ -535,7 +557,7 @@ function buildMetricData(metric: BaseMetricCore): MetricData {
     inputTokenCount: metric.inputTokens,
     outputTokenCount: metric.outputTokens,
     verboseLogs: metric.verboseLogs,
-    error: metric.error,
+    error: metric.skipped ? undefined : metric.error,
     skipped: metric.skipped,
   };
   const expectationsData = buildExpectationsData(metric, metricData);
