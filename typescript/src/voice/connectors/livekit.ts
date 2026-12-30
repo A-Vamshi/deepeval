@@ -67,7 +67,7 @@ export interface LiveKitConnectorOptions extends StreamingConnectorOptions {
  */
 export class LiveKitConnector extends StreamingConnector {
   protected readonly receiveSampleRate = SAMPLE_RATE;
-  private readonly options: LiveKitConnectorOptions;
+  protected readonly options: LiveKitConnectorOptions;
   private readonly identity: string;
   private call?: Call;
 
@@ -107,13 +107,11 @@ export class LiveKitConnector extends StreamingConnector {
       this.options.roomName ?? `deepeval-${randomUUID().slice(0, 13)}`;
     const token = this.options.token ?? (await this.createToken(roomName));
     const call = new Call(rtc, this.options.agentIdentity, {
-      onAudio: (audio) => this.events.push({ audio, receivedAt: now() }),
-      onSaid: (transcriptSegment) =>
-        this.events.push({ transcriptSegment, receivedAt: now() }),
+      onAudio: (audio) => this.receiveEvent({ audio }),
+      onSaid: (transcriptSegment) => this.receiveEvent({ transcriptSegment }),
       onHeard: (providerTranscript) =>
-        this.events.push({ providerTranscript, receivedAt: now() }),
-      onTurnEnd: () =>
-        this.events.push({ turnComplete: true, receivedAt: now() }),
+        this.receiveEvent({ providerTranscript }),
+      onTurnEnd: () => this.receiveEvent({ turnComplete: true }),
       onCallEnd: (reason) => {
         if (this.call !== call || this.callEnded) return;
         const lost =
@@ -125,14 +123,22 @@ export class LiveKitConnector extends StreamingConnector {
     this.call = call;
     try {
       await call.join(this.options.url as string, token);
+      await this.afterJoin(roomName);
       if (!(await call.waitForAgent(this.connectTimeoutS)))
-        throw new DeepEvalError(
-          `No agent${this.options.agentIdentity ? ` '${this.options.agentIdentity}'` : ""} joined the LiveKit room '${roomName}' within ${this.connectTimeoutS}s. Check that your agent is running, and that 'agentName' is the name it's registered with.`,
-        );
+        throw new DeepEvalError(this.describeNoAgent(roomName));
     } catch (error) {
       await this.disconnect();
       throw error;
     }
+    this.watchSilence();
+  }
+
+  /** For whoever has to bring the other side into the room, such as by phone. */
+  protected async afterJoin(_roomName: string): Promise<void> {}
+
+  protected describeNoAgent(roomName: string): string {
+    const { agentIdentity } = this.options;
+    return `No agent${agentIdentity ? ` '${agentIdentity}'` : ""} joined the LiveKit room '${roomName}' within ${this.connectTimeoutS}s. Check that your agent is running, and that 'agentName' is the name it's registered with.`;
   }
 
   private async createToken(roomName: string): Promise<string> {
@@ -175,6 +181,7 @@ export class LiveKitConnector extends StreamingConnector {
   }
 
   async disconnect(): Promise<void> {
+    this.stopWatchingSilence();
     const { call } = this;
     this.call = undefined;
     await call?.leave();

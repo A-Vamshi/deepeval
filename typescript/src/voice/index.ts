@@ -17,6 +17,18 @@ export {
   type LiveKitConnectorOptions,
 } from "@/voice/connectors/livekit";
 export {
+  PhoneConnector,
+  SIPConnector,
+  type PhoneConnectorOptions,
+  type SIPConnectorOptions,
+} from "@/voice/connectors/phone";
+export {
+  LiveKitProvider,
+  type LiveKitProviderOptions,
+  type SipMediaEncryption,
+  type SipTransport,
+} from "@/voice/connectors/phone-providers";
+export {
   PipecatConnector,
   type PipecatConnectorOptions,
 } from "@/voice/connectors/pipecat";

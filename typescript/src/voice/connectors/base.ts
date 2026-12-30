@@ -8,6 +8,7 @@ import {
 import {
   DEFAULT_SILENCE_RMS,
   readPcm,
+  rms,
   secondsOf,
   toAudio,
   type Pcm,
@@ -26,6 +27,7 @@ import {
 } from "@/voice/turn";
 
 const MIN_SPEECH_S = 0.3;
+const SILENCE_CHECK_S = 1;
 
 /** The agent's reply to one thing the caller said. */
 export interface ConnectorTurn {
@@ -111,6 +113,11 @@ export interface StreamingConnectorOptions {
   silenceThresholdRms?: number;
   /** How long to wait for a connection. Defaults to 15. */
   connectTimeoutS?: number;
+  /**
+   * Hang up once neither side has said anything for this long, such as on a line
+   * that went dead. Off by default.
+   */
+  silenceTimeoutS?: number;
 }
 
 /** A connector whose agent can be heard at any time. */
@@ -122,6 +129,11 @@ export abstract class StreamingConnector extends BaseVoiceConnector {
   protected events = new AgentEventQueue();
   private ended = false;
   private lostBecause?: string;
+  private readonly silenceTimeoutS?: number;
+  private silenceTimer?: NodeJS.Timeout;
+  private isCallerSpeaking = false;
+  /** When either side was last heard, or will be, for audio that came early. */
+  private soundUntil = 0;
 
   constructor(options: StreamingConnectorOptions = {}) {
     super();
@@ -129,6 +141,7 @@ export abstract class StreamingConnector extends BaseVoiceConnector {
     this.endOfTurnSilenceMs = timing.endOfTurnSilenceMs;
     this.maxTurnTimeoutS = timing.maxTurnTimeoutS;
     this.connectTimeoutS = options.connectTimeoutS ?? 15;
+    this.silenceTimeoutS = options.silenceTimeoutS;
     this.silenceThresholdRms =
       options.silenceThresholdRms ?? this.silenceThresholdRms;
   }
@@ -173,6 +186,52 @@ export abstract class StreamingConnector extends BaseVoiceConnector {
     this.lostBecause = undefined;
   }
 
+  /** Pass on what came from the agent. */
+  protected receiveEvent(event: Omit<AgentEvent, "receivedAt">): void {
+    const receivedAt = now();
+    const { audio } = event;
+    if (this.silenceTimer && audio && rms(audio) >= this.silenceThresholdRms)
+      this.soundUntil =
+        Math.max(this.soundUntil, receivedAt) +
+        audio.length / this.receiveSampleRate;
+    this.events.push({ ...event, receivedAt });
+  }
+
+  /** For once the call is set up. {@link stopWatchingSilence} has to follow. */
+  protected watchSilence(): void {
+    this.stopWatchingSilence();
+    const { silenceTimeoutS } = this;
+    if (!silenceTimeoutS) return;
+    this.soundUntil = now();
+    this.silenceTimer = setInterval(
+      () => {
+        if (this.isCallerSpeaking || this.isHeld()) this.soundUntil = now();
+        if (now() - this.soundUntil < silenceTimeoutS) return;
+        this.endCall(`Nobody said anything for ${silenceTimeoutS}s`);
+        this.disconnect().catch(() => {});
+      },
+      Math.min(SILENCE_CHECK_S, silenceTimeoutS / 4) * 1000,
+    );
+  }
+
+  protected stopWatchingSilence(): void {
+    clearInterval(this.silenceTimer);
+    this.silenceTimer = undefined;
+  }
+
+  private async sendSpeech(
+    pcm: Pcm,
+    options?: SpeakingOptions,
+  ): Promise<SentAudio> {
+    this.isCallerSpeaking = true;
+    try {
+      return await this.sendPcm(pcm, options);
+    } finally {
+      this.isCallerSpeaking = false;
+      this.soundUntil = Math.max(this.soundUntil, now());
+    }
+  }
+
   /** `reason` is for when the agent didn't hang up. */
   protected endCall(reason?: string): void {
     if (this.ended) return;
@@ -209,7 +268,7 @@ export abstract class StreamingConnector extends BaseVoiceConnector {
         cutOff.forEach((event) => events.push(event));
         return { ...sent, cutOff: await this.hearOut(events, 0, 0) };
       },
-      interrupt: (pcm, isStopped) => this.sendPcm(pcm, { isStopped }),
+      interrupt: (pcm, isStopped) => this.sendSpeech(pcm, { isStopped }),
     };
   }
 
@@ -221,7 +280,7 @@ export abstract class StreamingConnector extends BaseVoiceConnector {
     input: Pcm,
   ): Promise<{ sent: SentAudio; cutOff: AgentEvent[] }> {
     this.events.drain();
-    const sent = await this.sendPcm(input);
+    const sent = await this.sendSpeech(input);
     const { speechEndedAt } = sent;
     const received = this.events.drain();
     const cutOff = received.splice(

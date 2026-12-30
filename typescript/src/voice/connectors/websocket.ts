@@ -168,6 +168,7 @@ export abstract class BaseWebSocketConnector extends StreamingConnector {
       await this.disconnect();
       throw error;
     }
+    this.watchSilence();
   }
 
   private receive(data: string | Buffer, onReady: () => void): void {
@@ -177,7 +178,7 @@ export abstract class BaseWebSocketConnector extends StreamingConnector {
     if (reply !== undefined) this.send(reply);
     if (ready) onReady();
     if (Object.values(event).some((value) => value !== undefined))
-      this.events.push({ ...event, receivedAt: now() });
+      this.receiveEvent(event);
   }
 
   /** Raw audio can be split anywhere, even between a sample's two bytes. */
@@ -229,6 +230,7 @@ export abstract class BaseWebSocketConnector extends StreamingConnector {
   }
 
   async disconnect(): Promise<void> {
+    this.stopWatchingSilence();
     const { socket } = this;
     this.socket = undefined;
     this.utterances++;

@@ -11,7 +11,10 @@ import {
   CallbackVoiceConnector,
   ElevenLabsConnector,
   LiveKitConnector,
+  LiveKitProvider,
+  PhoneConnector,
   PipecatConnector,
+  SIPConnector,
   VapiConnector,
   VoiceConfig,
   WebSocketConnector,
@@ -51,7 +54,35 @@ import {
 const mockLiveKit = {
   room: undefined as any,
   track: { kind: 1 } as any,
+  identity: "agent",
+  /** The calls placed, and what to answer them with. */
+  dialed: [] as any[][],
+  dialError: undefined as Error | undefined,
+  deleted: [] as string[],
 };
+jest.mock(
+  "livekit-server-sdk",
+  () => ({
+    AccessToken: class {
+      addGrant() {}
+      async toJwt() {
+        return "token";
+      }
+    },
+    SipClient: class {
+      async createSipParticipant(...call: any[]) {
+        mockLiveKit.dialed.push(call);
+        if (mockLiveKit.dialError) throw mockLiveKit.dialError;
+      }
+    },
+    RoomServiceClient: class {
+      async deleteRoom(name: string) {
+        mockLiveKit.deleted.push(name);
+      }
+    },
+  }),
+  { virtual: true },
+);
 jest.mock(
   "@livekit/rtc-node",
   () => {
@@ -72,7 +103,8 @@ jest.mock(
           identity: token,
           publishTrack: async () => {},
         };
-        const agent = { identity: "agent", kind: 4, attributes: {} };
+        const { identity } = mockLiveKit;
+        const agent = { identity, kind: 4, attributes: {} };
         setTimeout(
           () =>
             this.handlers.trackSubscribed(
@@ -1115,6 +1147,140 @@ describe("connectors", () => {
     expect(
       () => new ElevenLabsConnector({ agentId: "a", region: "mars" }),
     ).toThrow("region");
+  });
+
+  describe("a call that's dialed", () => {
+    beforeEach(() => {
+      mockLiveKit.identity = "callee";
+      mockLiveKit.dialed = [];
+      mockLiveKit.deleted = [];
+    });
+    afterEach(() => {
+      mockLiveKit.identity = "agent";
+      mockLiveKit.dialError = undefined;
+      delete process.env.LIVEKIT_SIP_OUTBOUND_TRUNK_ID;
+    });
+    const provider = (options = {}) =>
+      new LiveKitProvider({
+        url: "wss://x",
+        apiKey: "k",
+        apiSecret: "s",
+        ...options,
+      });
+    const phone = (options = {}, providerOptions: object = { trunkId: "t" }) =>
+      new PhoneConnector({
+        phoneNumber: "+14155550100",
+        provider: provider(providerOptions),
+        dialIntervalS: 0,
+        ...options,
+      });
+
+    test("goes through the trunk, and is hung up once", async () => {
+      const connector = phone({ callerId: "+14155550199", ringTimeoutS: 10 });
+      await connector.connect();
+      const [trunkId, callTo, roomName, options, trunk] = mockLiveKit.dialed[0];
+      expect([trunkId, callTo, trunk]).toEqual([
+        "t",
+        "+14155550100",
+        undefined,
+      ]);
+      expect(options).toMatchObject({
+        fromNumber: "+14155550199",
+        participantIdentity: "callee",
+        ringingTimeout: 10,
+        maxCallDuration: 1800,
+        waitUntilAnswered: true,
+        media: { encryption: 0 },
+      });
+      await connector.disconnect();
+      await connector.disconnect();
+      expect(mockLiveKit.deleted).toEqual([roomName]);
+    });
+
+    test("can use a trunk that isn't set up on LiveKit", async () => {
+      const connector = phone(
+        {},
+        { trunkUri: "sips:out@Trunk.example.com:5061", trunkUsername: "u" },
+      );
+      await connector.connect();
+      expect(mockLiveKit.dialed[0][4]).toEqual({
+        hostname: "trunk.example.com:5061",
+        transport: 3,
+        authUsername: "u",
+        authPassword: "",
+      });
+      await connector.disconnect();
+    });
+
+    test("reaches a SIP address directly", async () => {
+      const connector = new SIPConnector({
+        sipUri: "sip:help@sip.example.com;transport=tcp",
+        provider: provider(),
+        transport: "tls",
+      });
+      await connector.connect();
+      const [trunkId, callTo, , options, trunk] = mockLiveKit.dialed[0];
+      expect([trunkId, callTo]).toEqual(["", "help"]);
+      expect(options.fromNumber).toBe("deepeval");
+      // The address decides first.
+      expect(trunk.transport).toBe(2);
+      await connector.disconnect();
+    });
+
+    test("says why it failed, and leaves no room behind", async () => {
+      const failWith = async (metadata: object, message = "m") => {
+        mockLiveKit.dialError = Object.assign(new Error(message), { metadata });
+        return phone()
+          .connect()
+          .catch((error: Error) => error.message);
+      };
+      expect(await failWith({ sip_status_code: "486" })).toContain("busy");
+      expect(
+        await failWith({ sip_status_code: "500", sip_status: "Oops" }),
+      ).toContain("Oops");
+      expect(await failWith({}, "no such trunk")).toContain("no such trunk");
+      expect(mockLiveKit.deleted).toHaveLength(3);
+    });
+
+    test("each copy dials into a room of its own", async () => {
+      const first = phone();
+      const second = first.clone();
+      await first.connect();
+      await second.connect();
+      const [one, two] = mockLiveKit.dialed.map((call) => call[2]);
+      expect(one).not.toBe(two);
+      await first.disconnect();
+      await second.disconnect();
+    });
+
+    test("ends once nobody has spoken for a while", async () => {
+      const connector = phone({ silenceTimeoutS: 0.2 });
+      await connector.connect();
+      expect(connector.callEnded).toBe(false);
+      await new Promise((done) => setTimeout(done, 400));
+      expect(connector.callEnded).toBe(true);
+      expect(connector.endReason).toContain("0.2s");
+      expect(mockLiveKit.deleted).toHaveLength(1);
+    });
+
+    test("needs a number, a trunk and a provider that work", () => {
+      expect(() => phone({ phoneNumber: "4155550100" })).toThrow("E.164");
+      expect(() => phone({}, {})).toThrow("TRUNK_ID");
+      expect(() => phone({}, { trunkUri: "nope" })).toThrow("SIP address");
+      expect(() => phone({ provider: {} })).toThrow("Provider");
+      expect(
+        () => new SIPConnector({ sipUri: "nope", provider: provider() }),
+      ).toThrow("SIP address");
+      expect(
+        () =>
+          new SIPConnector({
+            sipUri: "sip:a@b.c",
+            provider: provider({ trunkId: "t" }),
+          }),
+      ).toThrow("trunk");
+      process.env.LIVEKIT_SIP_OUTBOUND_TRUNK_ID = "env";
+      expect(() => phone({}, {})).not.toThrow();
+    });
   });
 
   describe("Vapi", () => {

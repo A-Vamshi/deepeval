@@ -112,4 +112,39 @@ export interface Server {
   ) => AccessToken;
   RoomConfiguration: new (options: { agents: any[] }) => unknown;
   RoomAgentDispatch: new (options: { agentName: string }) => unknown;
+  SipClient: new (
+    url: string,
+    apiKey: string | undefined,
+    apiSecret: string | undefined,
+  ) => {
+    createSipParticipant(
+      trunkId: string,
+      callTo: string,
+      roomName: string,
+      options: {
+        fromNumber?: string;
+        participantIdentity: string;
+        participantName: string;
+        headers?: Record<string, string>;
+        /** In seconds, as is every length of time here. */
+        ringingTimeout: number;
+        maxCallDuration: number;
+        krispEnabled: boolean;
+        waitUntilAnswered: boolean;
+        media: { encryption: number };
+        timeout: number;
+      },
+      trunk?: {
+        hostname: string;
+        transport: number;
+        authUsername: string;
+        authPassword: string;
+      },
+    ): Promise<unknown>;
+  };
+  RoomServiceClient: new (
+    url: string,
+    apiKey: string | undefined,
+    apiSecret: string | undefined,
+  ) => { deleteRoom(roomName: string): Promise<void> };
 }
