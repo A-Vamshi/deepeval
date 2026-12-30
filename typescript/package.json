@@ -298,8 +298,10 @@
     "livekit-server-sdk": ">=2.17.0",
     "mammoth": ">=1.6.0 <2",
     "ollama": ">=0.5.0",
+    "opusscript": ">=0.1.0 <0.2",
     "unpdf": ">=1.0.0",
     "vitest": ">=1.0.0",
+    "werift": ">=0.29.0 <1",
     "ws": ">=8.0.0"
   },
   "peerDependenciesMeta": {
@@ -345,10 +347,16 @@
     "ollama": {
       "optional": true
     },
+    "opusscript": {
+      "optional": true
+    },
     "unpdf": {
       "optional": true
     },
     "vitest": {
+      "optional": true
+    },
+    "werift": {
       "optional": true
     },
     "ws": {

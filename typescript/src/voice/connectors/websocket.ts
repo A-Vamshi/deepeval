@@ -239,14 +239,9 @@ export abstract class BaseWebSocketConnector extends SocketConnector {
 
   protected async openSocket(): Promise<WebSocket> {
     const headers = this.headers();
-    for (const [header, value] of Object.entries(headers ?? {}))
-      if (/[^\t\x20-\x7e\x80-\xff]/.test(value))
-        // The error for sending it would have the value in it.
-        throw new DeepEvalError(
-          `The '${header}' header of ${this.constructor.name} has a character in it that headers can't have, such as a line break.`,
-        );
-    const url = await this.resolveUrl();
-    return new (WebSocket as unknown as NodeWebSocket)(url, { headers });
+    const { name } = this.constructor;
+    assertHeaders(headers, name);
+    return openWebSocket(await this.resolveUrl(), headers, name);
   }
 }
 
@@ -344,6 +339,27 @@ export class WebSocketConnector extends BaseWebSocketConnector {
       interrupted: isType(options.interruptedType),
     };
   }
+}
+
+/** The error for sending one that isn't allowed would have its value in it. */
+export function assertHeaders(
+  headers: Record<string, string> | undefined,
+  connector: string,
+): void {
+  for (const [header, value] of Object.entries(headers ?? {}))
+    if (/[^\t\x20-\x7e\x80-\xff]/.test(value))
+      throw new DeepEvalError(
+        `The '${header}' header of ${connector} has a character in it that headers can't have, such as a line break.`,
+      );
+}
+
+export function openWebSocket(
+  url: string,
+  headers: Record<string, string> | undefined,
+  connector: string,
+): WebSocket {
+  assertHeaders(headers, connector);
+  return new (WebSocket as unknown as NodeWebSocket)(url, { headers });
 }
 
 /** The error for sending a key that headers can't have would have the key in it. */

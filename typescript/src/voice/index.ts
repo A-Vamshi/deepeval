@@ -39,6 +39,10 @@ export {
   type VapiConnectorOptions,
 } from "@/voice/connectors/vapi";
 export {
+  WebRTCConnector,
+  type WebRTCConnectorOptions,
+} from "@/voice/connectors/webrtc";
+export {
   BaseWebSocketConnector,
   WebSocketConnector,
   type BaseWebSocketConnectorOptions,

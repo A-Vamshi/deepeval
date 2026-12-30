@@ -18,6 +18,7 @@ import {
   TwilioProvider,
   VapiConnector,
   VoiceConfig,
+  WebRTCConnector,
   WebSocketConnector,
 } from "@/voice";
 import { withBackground } from "@/voice/background";
@@ -40,6 +41,8 @@ import {
   encodeMessageFrame,
 } from "@/voice/connectors/pipecat-frames";
 import { decodeMulaw, encodeMulaw } from "@/voice/mulaw";
+import { readText } from "@/voice/connectors/webrtc";
+import { readAnswer, readCandidate } from "@/voice/connectors/webrtc-signaling";
 import { safeFolderName } from "@/voice/output";
 import { renderCall } from "@/voice/timeline";
 import {
@@ -62,6 +65,78 @@ const mockLiveKit = {
   dialError: undefined as Error | undefined,
   deleted: [] as string[],
 };
+/** Stands in for `werift` and `opusscript`, with audio that's "encoded" as is. */
+const mockWebRTC = { peer: undefined as any, sent: [] as Int16Array[] };
+jest.mock(
+  "werift",
+  () => ({
+    RTCPeerConnection: class {
+      localDescription?: object;
+      candidates: object[] = [];
+      channel?: any;
+      onState?: (state: string) => void;
+      connectionStateChange = {
+        subscribe: (listener: any) => (this.onState = listener),
+      };
+      ontrack?: (event: object) => void;
+      constructor(readonly options: object) {
+        mockWebRTC.peer = this;
+      }
+      addTransceiver() {}
+      createDataChannel(label: string) {
+        this.channel = { label, readyState: "open", send: jest.fn() };
+        return this.channel;
+      }
+      async createOffer() {
+        return { sdp: "v=offer" };
+      }
+      async setLocalDescription(description: object) {
+        this.localDescription = description;
+      }
+      async setRemoteDescription() {
+        setTimeout(() => {
+          this.onState?.("connected");
+          this.ontrack?.({
+            track: {
+              kind: "audio",
+              onReceiveRtp: {
+                subscribe: (listener: any) => ((this as any).say = listener),
+              },
+            },
+          });
+        }, 0);
+      }
+      async addIceCandidate(candidate: object) {
+        this.candidates.push(candidate);
+      }
+      async close() {}
+    },
+    MediaStreamTrack: class {
+      writeRtp({ payload }: { payload: Buffer }) {
+        mockWebRTC.sent.push(new Int16Array(new Uint8Array(payload).buffer));
+      }
+    },
+    RtpPacket: class {
+      constructor(
+        readonly header: object,
+        readonly payload: Buffer,
+      ) {}
+    },
+    RtpHeader: class {},
+    useOPUS: () => ({}),
+  }),
+  { virtual: true },
+);
+jest.mock(
+  "opusscript",
+  () =>
+    class {
+      encode = (audio: Buffer) => audio;
+      decode = (audio: Buffer) => audio;
+      delete() {}
+    },
+  { virtual: true },
+);
 jest.mock(
   "livekit-server-sdk",
   () => ({
@@ -1408,6 +1483,113 @@ describe("connectors", () => {
       expect(() => phone({ callerId: undefined })).toThrow("callerId");
       expect(() => phone({}, { accountSid: "" })).toThrow("TWILIO_ACCOUNT_SID");
       expect(() => phone({}, { publicUrl: "http://x.y" })).toThrow("https");
+    });
+  });
+
+  describe("WebRTC", () => {
+    const realFetch = global.fetch;
+    let requests: any[];
+    let response: () => Response;
+    beforeEach(() => {
+      requests = [];
+      response = () => new Response("v=answer");
+      global.fetch = (async (url: string, init: object) => {
+        requests.push({ url, ...init });
+        return response();
+      }) as typeof fetch;
+      mockWebRTC.sent = [];
+    });
+    afterEach(() => {
+      global.fetch = realFetch;
+    });
+    const create = (options = {}) =>
+      new WebRTCConnector({
+        signalingUrl: "https://agent/offer",
+        turnDetection: "eager",
+        ...options,
+      });
+    const packet = (sequenceNumber: number, level: number, ms = 20) => ({
+      header: { sequenceNumber },
+      payload: Buffer.from(new Int16Array(48 * ms).fill(level).buffer),
+    });
+
+    test("carries a turn, and what the agent says it said", async () => {
+      const connector = create({ headers: { "x-key": "v" } });
+      await connector.connect();
+      expect(requests[0]).toMatchObject({
+        url: "https://agent/offer",
+        body: "v=offer",
+        headers: { "x-key": "v", "content-type": "application/sdp" },
+      });
+      const { peer } = mockWebRTC;
+      expect(peer.options.iceServers[0].urls).toContain("stun:");
+      const turn = connector.exchangeTurn(toAudio(pcm(60)));
+      await new Promise((done) => setTimeout(done, 150));
+      peer.channel.onmessage({ data: '{"text":" Hello. "}' });
+      peer.say(packet(65535, 5000, 400));
+      // The number starts over, and one that's late is dropped.
+      peer.say(packet(0, 5000, 100));
+      peer.say(packet(65534, 5000, 400));
+      peer.say(packet(1, 0, 600));
+      const reply = await turn;
+      expect(reply.transcript).toBe("Hello.");
+      expect(reply.audio?.duration).toBeCloseTo(0.5);
+      const loud = mockWebRTC.sent.filter((samples) => samples[0] > 1000);
+      expect(loud).toHaveLength(3);
+      // The microphone stays on.
+      expect(mockWebRTC.sent.length).toBeGreaterThan(loud.length);
+      connector.sendText("hi");
+      expect(peer.channel.send).toHaveBeenCalledWith("hi");
+      await connector.disconnect();
+      expect(() => connector.sendText("hi")).toThrow("data channel");
+    });
+
+    test("tells a lost connection from a hang-up", async () => {
+      jest.spyOn(console, "error").mockImplementation(() => {});
+      const lost = create();
+      await lost.connect();
+      mockWebRTC.peer.onState("failed");
+      expect(lost.endReason).toContain("lost");
+      await lost.disconnect();
+      // Its text closing is the first sign, unless it's still talking.
+      const hungUp = create();
+      await hungUp.connect();
+      mockWebRTC.peer.channel.onclose();
+      const talking = setInterval(() => mockWebRTC.peer.say(packet(1, 0)), 50);
+      await new Promise((done) => setTimeout(done, 1100));
+      expect(hungUp.callEnded).toBe(false);
+      clearInterval(talking);
+      mockWebRTC.peer.channel.onclose();
+      await new Promise((done) => setTimeout(done, 1100));
+      expect(hungUp.callEnded).toBe(true);
+      expect(hungUp.endReason).toBeUndefined();
+      await hungUp.disconnect();
+    });
+
+    test("says why it couldn't connect", async () => {
+      response = () => new Response("who are you", { status: 401 });
+      await expect(create().connect()).rejects.toThrow("who are you");
+      expect(() => create({ signalingUrl: "ftp://x" })).toThrow("signalingUrl");
+      const headers = { key: "SECRET\n" };
+      expect(() => create({ headers })).toThrow("'key' header");
+      expect(() => create({ headers })).not.toThrow("SECRET");
+    });
+
+    test("reads the answers, addresses and text agents send", () => {
+      expect(readAnswer("  v=0 x")).toBe("v=0 x");
+      expect(readAnswer('{"sdp":"v=0"}')).toBe("v=0");
+      expect(readAnswer('{"answer":{"sdp":"v=0"}}')).toBe("v=0");
+      expect(() => readAnswer("<html>")).toThrow("no SDP answer");
+      const candidate = { candidate: "c", sdpMid: "0", sdpMLineIndex: 0 };
+      expect(readCandidate({ type: "candidate", ...candidate })).toEqual(
+        candidate,
+      );
+      expect(readCandidate({ candidate })).toEqual(candidate);
+      expect(readCandidate({ candidate: { candidate: "" } })).toBeUndefined();
+      expect(readText(" hi ")).toBe("hi");
+      expect(readText(Buffer.from('{"content":"hi"}'))).toBe("hi");
+      expect(readText('{"other":1}')).toBeUndefined();
+      expect(readText("[laughs]")).toBe("[laughs]");
     });
   });
 
