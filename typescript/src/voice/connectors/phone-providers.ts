@@ -20,6 +20,27 @@ export interface LiveKitProviderOptions {
   mediaEncryption?: SipMediaEncryption;
 }
 
+export interface TwilioProviderOptions {
+  /**
+   * An `https://` address that leads to `port` on this machine, such as a
+   * tunnel's. Twilio streams the audio of its calls to it.
+   */
+  publicUrl: string;
+  /** Defaults to `TWILIO_ACCOUNT_SID`. */
+  accountSid?: string;
+  /** Defaults to `TWILIO_AUTH_TOKEN`. */
+  authToken?: string;
+  /** What to listen on. Defaults to `0.0.0.0`, which is every address. */
+  host?: string;
+  /** Defaults to 8765. */
+  port?: number;
+}
+
+/** Places calls with your Twilio account. */
+export class TwilioProvider {
+  constructor(readonly options: TwilioProviderOptions) {}
+}
+
 /** Places calls with your LiveKit project. */
 export class LiveKitProvider {
   constructor(readonly options: LiveKitProviderOptions = {}) {}

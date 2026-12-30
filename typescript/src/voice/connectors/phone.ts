@@ -12,8 +12,10 @@ import {
 } from "@/voice/connectors/livekit-sip";
 import {
   LiveKitProvider,
+  TwilioProvider,
   type SipTransport,
 } from "@/voice/connectors/phone-providers";
+import { TwilioConnector } from "@/voice/connectors/twilio";
 import type { VoiceLine } from "@/voice/line";
 import type { AgentSpeech } from "@/voice/turn";
 
@@ -60,15 +62,20 @@ abstract class DialedConnector extends BaseVoiceConnector {
 export interface PhoneConnectorOptions extends DialOptions {
   /** With the country code, such as `+14155550100`. */
   phoneNumber: string;
-  provider: LiveKitProvider;
+  provider: LiveKitProvider | TwilioProvider;
 }
 
 /** An agent that answers a phone number. */
 export class PhoneConnector extends DialedConnector {
   constructor({ phoneNumber, provider, ...options }: PhoneConnectorOptions) {
-    if (!(provider instanceof LiveKitProvider))
-      throw new DeepEvalError("PhoneConnector needs a LiveKitProvider.");
-    super(callPhoneWithLiveKit(phoneNumber, provider, options));
+    if (provider instanceof LiveKitProvider)
+      super(callPhoneWithLiveKit(phoneNumber, provider, options));
+    else if (provider instanceof TwilioProvider)
+      super(new TwilioConnector(phoneNumber, provider, options));
+    else
+      throw new DeepEvalError(
+        "PhoneConnector needs a 'provider', which is a LiveKitProvider or a TwilioProvider.",
+      );
   }
 }
 

@@ -15,6 +15,7 @@ import {
   PhoneConnector,
   PipecatConnector,
   SIPConnector,
+  TwilioProvider,
   VapiConnector,
   VoiceConfig,
   WebSocketConnector,
@@ -38,6 +39,7 @@ import {
   encodeAudioFrame,
   encodeMessageFrame,
 } from "@/voice/connectors/pipecat-frames";
+import { decodeMulaw, encodeMulaw } from "@/voice/mulaw";
 import { safeFolderName } from "@/voice/output";
 import { renderCall } from "@/voice/timeline";
 import {
@@ -1280,6 +1282,132 @@ describe("connectors", () => {
       ).toThrow("trunk");
       process.env.LIVEKIT_SIP_OUTBOUND_TRUNK_ID = "env";
       expect(() => phone({}, {})).not.toThrow();
+    });
+  });
+
+  describe("Twilio", () => {
+    const PORT = 18923;
+    const PATH = "/deepeval/twilio/stream";
+    const realFetch = global.fetch;
+    let requests: { path: string; body?: Record<string, string> }[];
+    /** What Twilio says of a call, and what it does once one is placed. */
+    let status: string;
+    let answer: (twiml: string) => void;
+
+    beforeEach(() => {
+      requests = [];
+      status = "ringing";
+      answer = () => {};
+      global.fetch = (async (url: string, { body }: { body?: any }) => {
+        const path = url.split("/Accounts/AC1")[1];
+        const fields = body && Object.fromEntries(body);
+        requests.push({ path, body: fields });
+        if (path === "/Calls.json") setTimeout(() => answer(fields.Twiml), 0);
+        return new Response(JSON.stringify({ sid: "CA1", status }));
+      }) as typeof fetch;
+    });
+    afterEach(() => {
+      global.fetch = realFetch;
+    });
+
+    const phone = (options = {}, providerOptions = {}) =>
+      new PhoneConnector({
+        phoneNumber: "+14155550100",
+        callerId: "+14155550199",
+        dialIntervalS: 0,
+        turnDetection: "eager",
+        provider: new TwilioProvider({
+          publicUrl: "https://tunnel.example",
+          accountSid: "AC1",
+          authToken: "token",
+          host: "127.0.0.1",
+          port: PORT,
+          ...providerOptions,
+        }),
+        ...options,
+      });
+    /** Connect the way Twilio does. */
+    const stream = (key: string) => {
+      const socket = new WebSocket(`ws://127.0.0.1:${PORT}${PATH}`);
+      socket.onopen = () =>
+        socket.send(
+          JSON.stringify({
+            event: "start",
+            start: {
+              streamSid: "MZ1",
+              customParameters: { deepeval_call: key },
+            },
+          }),
+        );
+      return socket;
+    };
+    const keyIn = (twiml: string) => /value="([^"]+)"/.exec(twiml)![1];
+
+    test("phone audio survives the trip", () => {
+      const samples = new Int16Array([0, 100, -100, 5000, -32768, 32767]);
+      const there = encodeMulaw(samples);
+      // From Python's `pcm16_to_ulaw`.
+      expect(there.toString("hex")).toBe("fff272ab0080");
+      expect(decodeMulaw(there)).toEqual(
+        new Int16Array([0, 104, -104, 5116, -32124, 32124]),
+      );
+    });
+
+    test("an answered call carries audio both ways, and is hung up", async () => {
+      let socket!: WebSocket;
+      const heard: string[] = [];
+      answer = (twiml) => {
+        expect(twiml).toContain(`url="wss://tunnel.example${PATH}"`);
+        socket = stream(keyIn(twiml));
+        socket.onmessage = ({ data }) => heard.push(data);
+      };
+      const connector = phone();
+      await connector.connect();
+      const turn = connector.exchangeTurn(toAudio(pcm(60)));
+      await new Promise((done) => setTimeout(done, 120));
+      const payload = encodeMulaw(sound(400)).toString("base64");
+      socket.send(JSON.stringify({ event: "media", media: { payload } }));
+      expect((await turn).audio?.duration).toBeCloseTo(0.4);
+      expect(JSON.parse(heard[0])).toMatchObject({
+        event: "media",
+        streamSid: "MZ1",
+      });
+      socket.send(JSON.stringify({ event: "stop" }));
+      await new Promise((done) => setTimeout(done, 30));
+      expect(connector.callEnded).toBe(true);
+      await connector.disconnect();
+      expect(requests[0].body).toMatchObject({
+        To: "+14155550100",
+        From: "+14155550199",
+        Timeout: "45",
+      });
+      expect(requests[requests.length - 1]).toEqual({
+        path: "/Calls/CA1.json",
+        body: { Status: "completed" },
+      });
+    });
+
+    test("a stream of some other call is turned away", async () => {
+      let isClosed = false;
+      answer = () => {
+        stream("guess").onclose = () => (isClosed = true);
+      };
+      await expect(phone({ connectTimeoutS: 0.5 }).connect()).rejects.toThrow(
+        "didn't answer",
+      );
+      expect(isClosed).toBe(true);
+    });
+
+    test("says why a call didn't go through", async () => {
+      status = "busy";
+      await expect(phone().connect()).rejects.toThrow("busy");
+    });
+
+    test("needs a number to call from, credentials and a public address", () => {
+      delete process.env.TWILIO_ACCOUNT_SID;
+      expect(() => phone({ callerId: undefined })).toThrow("callerId");
+      expect(() => phone({}, { accountSid: "" })).toThrow("TWILIO_ACCOUNT_SID");
+      expect(() => phone({}, { publicUrl: "http://x.y" })).toThrow("https");
     });
   });
 

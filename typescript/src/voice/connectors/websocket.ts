@@ -42,8 +42,8 @@ type NodeWebSocket = new (
   options?: { headers?: Record<string, string> },
 ) => WebSocket;
 
-/** Raw audio over a WebSocket. Extend it for a service with its own messages. */
-export abstract class BaseWebSocketConnector extends StreamingConnector {
+/** Raw audio over a WebSocket, whichever side it was opened from. */
+export abstract class SocketConnector extends StreamingConnector {
   protected sendSampleRate: number;
   protected receiveRate: number;
   private readonly trailingSilenceMs: number;
@@ -61,16 +61,14 @@ export abstract class BaseWebSocketConnector extends StreamingConnector {
     this.trailingSilenceMs = options.trailingSilenceMs ?? 1500;
   }
 
-  protected abstract resolveUrl(): Promise<string>;
+  /** Failing here is followed by {@link disconnect}. */
+  protected abstract openSocket(): Promise<WebSocket>;
   protected abstract encodeAudio(pcm: Buffer): string | Buffer;
   /** `undefined` for a message to ignore. */
   protected abstract decodeMessage(
     data: string | Buffer,
   ): InboundMessage | undefined;
 
-  protected headers(): Record<string, string> | undefined {
-    return undefined;
-  }
   protected initialMessages(): (string | Buffer)[] {
     return [];
   }
@@ -90,22 +88,11 @@ export abstract class BaseWebSocketConnector extends StreamingConnector {
     this.sendSampleRate = this.sampleRate;
     this.receiveRate = this.sampleRate;
     const name = this.constructor.name;
-    const headers = this.headers();
-    for (const [header, value] of Object.entries(headers ?? {}))
-      if (/[^\t\x20-\x7e\x80-\xff]/.test(value))
-        // The error for sending it would have the value in it.
-        throw new DeepEvalError(
-          `The '${header}' header of ${name} has a character in it that headers can't have, such as a line break.`,
-        );
-    const url = await this.resolveUrl();
-    const socket = new (WebSocket as unknown as NodeWebSocket)(url, {
-      headers,
-    });
-    socket.binaryType = "arraybuffer";
-    this.socket = socket;
-
     let isReady = false;
     try {
+      const socket = await this.openSocket();
+      socket.binaryType = "arraybuffer";
+      this.socket = socket;
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(
           () =>
@@ -125,10 +112,14 @@ export abstract class BaseWebSocketConnector extends StreamingConnector {
             resolve();
           }
         };
-        socket.onopen = () => {
+        const onOpen = () => {
           this.initialMessages().forEach((message) => this.send(message));
           if (this.isReadyOnConnect) settle();
         };
+        if (socket.readyState === WebSocket.OPEN) onOpen();
+        else if (socket.readyState === WebSocket.CONNECTING)
+          socket.onopen = onOpen;
+        else settle(new DeepEvalError(`${name} was disconnected right away.`));
         socket.onmessage = ({ data }) => {
           try {
             this.receive(
@@ -235,6 +226,27 @@ export abstract class BaseWebSocketConnector extends StreamingConnector {
     this.socket = undefined;
     this.utterances++;
     socket?.close();
+  }
+}
+
+/** An agent reached at a URL. Extend it for a service with its own messages. */
+export abstract class BaseWebSocketConnector extends SocketConnector {
+  protected abstract resolveUrl(): Promise<string>;
+
+  protected headers(): Record<string, string> | undefined {
+    return undefined;
+  }
+
+  protected async openSocket(): Promise<WebSocket> {
+    const headers = this.headers();
+    for (const [header, value] of Object.entries(headers ?? {}))
+      if (/[^\t\x20-\x7e\x80-\xff]/.test(value))
+        // The error for sending it would have the value in it.
+        throw new DeepEvalError(
+          `The '${header}' header of ${this.constructor.name} has a character in it that headers can't have, such as a line break.`,
+        );
+    const url = await this.resolveUrl();
+    return new (WebSocket as unknown as NodeWebSocket)(url, { headers });
   }
 }
 

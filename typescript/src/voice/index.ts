@@ -24,9 +24,11 @@ export {
 } from "@/voice/connectors/phone";
 export {
   LiveKitProvider,
+  TwilioProvider,
   type LiveKitProviderOptions,
   type SipMediaEncryption,
   type SipTransport,
+  type TwilioProviderOptions,
 } from "@/voice/connectors/phone-providers";
 export {
   PipecatConnector,
