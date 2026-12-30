@@ -17,6 +17,14 @@ export {
   type LiveKitConnectorOptions,
 } from "@/voice/connectors/livekit";
 export {
+  PipecatConnector,
+  type PipecatConnectorOptions,
+} from "@/voice/connectors/pipecat";
+export {
+  VapiConnector,
+  type VapiConnectorOptions,
+} from "@/voice/connectors/vapi";
+export {
   BaseWebSocketConnector,
   WebSocketConnector,
   type BaseWebSocketConnectorOptions,

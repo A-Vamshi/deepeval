@@ -2,6 +2,7 @@ import { getSettings } from "@/config/settings";
 import { DeepEvalError } from "@/errors";
 import { getLogger } from "@/logger";
 import {
+  assertApiKey,
   BaseWebSocketConnector,
   parseObject,
   type BaseWebSocketConnectorOptions,
@@ -95,11 +96,7 @@ export class ElevenLabsConnector extends BaseWebSocketConnector {
     )?.trim();
     if (!apiKey) return `wss://${this.host}/v1/convai/conversation?${query}`;
 
-    // The error for sending it would have the key in it.
-    if (!/^[\x21-\x7e]+$/.test(apiKey))
-      throw new DeepEvalError(
-        "The ElevenLabs API key has a character in it that keys can't have, such as a space or a curly quote.",
-      );
+    assertApiKey("ElevenLabs", apiKey);
 
     // A private agent is reached through a URL signed for one conversation.
     const response = await fetch(

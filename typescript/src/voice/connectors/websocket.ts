@@ -332,6 +332,14 @@ export class WebSocketConnector extends BaseWebSocketConnector {
   }
 }
 
+/** The error for sending a key that headers can't have would have the key in it. */
+export function assertApiKey(service: string, apiKey: string): void {
+  if (!/^[\x21-\x7e]+$/.test(apiKey))
+    throw new DeepEvalError(
+      `The ${service} API key has a character in it that keys can't have, such as a space or a curly quote.`,
+    );
+}
+
 export function parseObject(
   data: string | Buffer,
 ): Record<string, any> | undefined {

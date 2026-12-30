@@ -99,7 +99,8 @@ export function encodeWav(
   return Buffer.concat([header, data]);
 }
 
-function downmix(samples: Int16Array, channels: number): Int16Array {
+/** Mix the channels of each moment, which are next to each other, into one. */
+export function downmix(samples: Int16Array, channels: number): Int16Array {
   if (channels === 1) return samples;
   const mono = new Int16Array(Math.floor(samples.length / channels));
   for (let i = 0; i < mono.length; i++) {

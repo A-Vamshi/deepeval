@@ -11,6 +11,8 @@ import {
   CallbackVoiceConnector,
   ElevenLabsConnector,
   LiveKitConnector,
+  PipecatConnector,
+  VapiConnector,
   VoiceConfig,
   WebSocketConnector,
 } from "@/voice";
@@ -28,6 +30,11 @@ import {
   toAudio,
   type Pcm,
 } from "@/voice/pcm";
+import {
+  decodeFrame,
+  encodeAudioFrame,
+  encodeMessageFrame,
+} from "@/voice/connectors/pipecat-frames";
 import { safeFolderName } from "@/voice/output";
 import { renderCall } from "@/voice/timeline";
 import {
@@ -1108,6 +1115,220 @@ describe("connectors", () => {
     expect(
       () => new ElevenLabsConnector({ agentId: "a", region: "mars" }),
     ).toThrow("region");
+  });
+
+  describe("Vapi", () => {
+    const realFetch = global.fetch;
+    afterEach(() => {
+      global.fetch = realFetch;
+      delete process.env.VAPI_API_KEY;
+    });
+    /** Answer the request that creates a call, and return what it was. */
+    const answerWith = (body: object, status = 200) => {
+      const requests: { url: string; headers: any; body: any }[] = [];
+      global.fetch = (async (url: string, init: any) => {
+        requests.push({ ...init, url, body: JSON.parse(init.body) });
+        return new Response(JSON.stringify(body), { status });
+      }) as typeof fetch;
+      return requests;
+    };
+    const create = (options = {}) =>
+      new VapiConnector({ assistantId: "a", apiKey: "k", ...options }) as any;
+    const read = (connector: any, message: object) =>
+      connector.decodeMessage(JSON.stringify(message));
+
+    test("creates the call, and uses the rate it settles on", async () => {
+      const requests = answerWith({
+        transport: {
+          websocketCallUrl: "wss://call",
+          audioFormat: { format: "pcm_s16le", sampleRate: 16000 },
+        },
+      });
+      const connector = create({ baseUrl: "https://proxy/" });
+      expect(await connector.resolveUrl()).toBe("wss://call");
+      expect(connector.receiveSampleRate).toBe(16000);
+      expect(connector.sendSampleRate).toBe(16000);
+      expect(requests[0].url).toBe("https://proxy/call");
+      expect(requests[0].headers.authorization).toBe("Bearer k");
+      expect(requests[0].body).toEqual({
+        assistantId: "a",
+        transport: {
+          provider: "vapi.websocket",
+          audioFormat: {
+            format: "pcm_s16le",
+            container: "raw",
+            sampleRate: 24000,
+          },
+        },
+      });
+    });
+
+    test("a narrowed clientMessages gets back the ones that are read", async () => {
+      const requests = answerWith({
+        transport: { websocketCallUrl: "wss://c" },
+      });
+      const send = async (assistantOverrides: object) => {
+        await create({ assistantOverrides }).resolveUrl();
+        return requests[requests.length - 1].body.assistantOverrides;
+      };
+      expect(await send({ firstMessage: "Hi" })).toEqual({
+        firstMessage: "Hi",
+      });
+      expect(await send({ clientMessages: ["hang", "transcript"] })).toEqual({
+        clientMessages: ["hang", "transcript", "speech-update"],
+      });
+    });
+
+    test("says why there's no call", async () => {
+      await expect(create({ apiKey: "" }).resolveUrl()).rejects.toThrow(
+        "VAPI_API_KEY",
+      );
+      answerWith({ message: "no such assistant" }, 404);
+      await expect(create().resolveUrl()).rejects.toThrow("no such assistant");
+      answerWith({ id: "1" });
+      await expect(create().resolveUrl()).rejects.toThrow("websocketCallUrl");
+      const error = await create({ apiKey: "sk SECRET" })
+        .resolveUrl()
+        .catch((error: Error) => error);
+      expect(error.message).not.toContain("SECRET");
+    });
+
+    test("reads its messages, in an envelope or not", () => {
+      const connector = create();
+      const transcript = {
+        type: "transcript",
+        role: "assistant",
+        transcriptType: "final",
+        transcript: " Hello. ",
+      };
+      expect(read(connector, transcript)).toEqual({
+        transcriptSegment: "Hello.",
+      });
+      expect(read(connector, { message: transcript })).toEqual({
+        transcriptSegment: "Hello.",
+      });
+      expect(read(connector, { ...transcript, role: "user" })).toEqual({
+        providerTranscript: "Hello.",
+      });
+      expect(
+        read(connector, { ...transcript, transcriptType: "partial" }),
+      ).toBeUndefined();
+      const stopped = { type: "speech-update", status: "stopped" };
+      expect(read(connector, { ...stopped, role: "assistant" })).toEqual({
+        turnComplete: true,
+      });
+      expect(read(connector, { ...stopped, role: "user" })).toBeUndefined();
+      expect(read(connector, { type: "user-interrupted" })).toEqual({
+        interrupted: true,
+      });
+      expect(connector.decodeMessage("junk")).toBeUndefined();
+      expect(connector.decodeMessage(Buffer.from([1, 0]))).toEqual({
+        audio: new Int16Array([1]),
+      });
+    });
+
+    test("ends the call before it disconnects", async () => {
+      const connector = create();
+      const sent: string[] = [];
+      connector.send = (message: string) => sent.push(message);
+      await connector.disconnect();
+      expect(sent).toEqual(['{"type":"end-call"}']);
+    });
+  });
+
+  describe("Pipecat", () => {
+    const create = (options = {}) =>
+      new PipecatConnector({ url: "ws://x", ...options }) as any;
+    const rtvi = (type: string, data?: object) =>
+      encodeMessageFrame({ label: "rtvi-ai", type, data });
+
+    test("frames are the ones the Python SDK sends, and are read back", () => {
+      // What Python's `encode_audio_frame` makes of the same audio.
+      expect(encodeAudioFrame(Buffer.from([1, 2]), 16000).toString("hex")).toBe(
+        "12091a02010220807d2801",
+      );
+      expect(decodeFrame(encodeAudioFrame(Buffer.from([1, 2]), 16000))).toEqual(
+        {
+          kind: "audio",
+          audio: Buffer.from([1, 2]),
+          sampleRate: 16000,
+          channels: 1,
+        },
+      );
+      expect(decodeFrame(encodeMessageFrame({ a: "é" }))).toEqual({
+        kind: "message",
+        data: '{"a":"é"}',
+      });
+      // A field that isn't known, and has a number no `number` holds exactly.
+      expect(
+        decodeFrame(Buffer.from("120f30ffffffffffffffffff011a020102", "hex")),
+      ).toMatchObject({ kind: "audio", audio: Buffer.from([1, 2]) });
+      expect(decodeFrame(Buffer.alloc(0))).toBeUndefined();
+      expect(() => decodeFrame(Buffer.from([0x12, 0x50, 1]))).toThrow("short");
+      expect(() => decodeFrame(Buffer.alloc(20, 0xff))).toThrow();
+    });
+
+    test("announces itself, unless told not to", () => {
+      const frame = decodeFrame(create().initialMessages()[0]) as any;
+      expect(JSON.parse(frame.data)).toMatchObject({
+        label: "rtvi-ai",
+        type: "client-ready",
+      });
+      expect(create({ clientReady: false }).initialMessages()).toEqual([]);
+    });
+
+    test("audio goes out at the rate the pipeline listens at", async () => {
+      const connector = create({ agentSampleRate: 8000 });
+      await connector.resolveUrl();
+      expect(
+        decodeFrame(connector.encodeAudio(Buffer.from([1, 0]))),
+      ).toMatchObject({ sampleRate: 8000 });
+    });
+
+    test("audio comes back at one rate, whatever the pipeline's is", () => {
+      const connector = create();
+      const samples = new Int16Array(320).fill(700);
+      const heard = connector.decodeMessage(
+        encodeAudioFrame(Buffer.from(samples.buffer), 16000),
+      );
+      expect(heard.audio).toEqual(new Int16Array(480).fill(700));
+      // Each frame can also be a WAV of its own, in stereo here.
+      const wav = encodeWav(new Int16Array([100, 300]), 24000, 2);
+      expect(connector.decodeMessage(encodeAudioFrame(wav, 1)).audio).toEqual(
+        new Int16Array([200]),
+      );
+    });
+
+    test("only waits to be told a turn is over once it has been", () => {
+      const connector = create();
+      expect(connector.signalsTurnComplete).toBe(false);
+      expect(connector.decodeMessage(rtvi("bot-stopped-speaking"))).toEqual({
+        turnComplete: true,
+      });
+      expect(connector.signalsTurnComplete).toBe(true);
+    });
+
+    test("tells the agent's words from the caller's", () => {
+      const connector = create();
+      expect(
+        connector.decodeMessage(rtvi("bot-transcription", { text: " Hi. " })),
+      ).toEqual({ transcriptSegment: "Hi." });
+      // Field 3 of a frame is a transcription, and field 1 is text.
+      const frame = (field: number) =>
+        Buffer.concat([
+          Buffer.from([field * 8 + 2, 4, 0x1a, 2]),
+          Buffer.from("yo"),
+        ]);
+      expect(connector.decodeMessage(frame(3))).toEqual({
+        providerTranscript: "yo",
+      });
+      expect(connector.decodeMessage(frame(1))).toBeUndefined();
+      expect(connector.decodeMessage(rtvi("bot-interrupted"))).toEqual({
+        interrupted: true,
+      });
+      expect(connector.decodeMessage(rtvi("bot-llm-text"))).toBeUndefined();
+      expect(connector.decodeMessage("text")).toBeUndefined();
+    });
   });
 });
 
